@@ -75,3 +75,15 @@ def test_low_string_still_used_when_no_mid_equivalent() -> None:
     tab_notes, _ = optimize_fretboard([note(40)], tone_profile="warm")
     assert tab_notes[0].string_idx == 0
     assert tab_notes[0].fret == 0
+
+
+def test_baritone_phrase_stays_on_low_strings_without_giant_jumps() -> None:
+    # Descends across D3 (50) into baritone notes (< D3: C3=48, B2=47, A2=45) and back up.
+    notes = [note(m, start=i * 0.4) for i, m in enumerate([55, 53, 52, 50, 48, 47, 45, 48, 50, 52])]
+    tab_notes, _ = optimize_fretboard(notes, tone_profile="warm")
+
+    low_tabs = [t for t in tab_notes if t.note.midi < 50]
+    assert low_tabs
+    assert all(t.string_idx in (0, 1) for t in low_tabs)
+    deltas = [abs(b.fret - a.fret) for a, b in zip(tab_notes, tab_notes[1:])]
+    assert max(deltas) <= 5

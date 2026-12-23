@@ -19,6 +19,16 @@ ARTICULATION_TAGS = {
     Articulation.SLIDE_UP: "s",
     Articulation.SLIDE_DOWN: "s",
 }
+LEGATO_ARTICULATIONS = frozenset(
+    {
+        Articulation.HAMMER_ON,
+        Articulation.PULL_OFF,
+        Articulation.SLIDE_UP,
+        Articulation.SLIDE_DOWN,
+    }
+)
+LEGATO_SUFFIXES = ("{h}", "{p}", "{s}")
+LEGATO_BEAT_GAP_TOL = 1e-6
 
 
 def _escape_title(title: str) -> str:
@@ -30,9 +40,11 @@ def _articulation_suffix(articulation: Articulation) -> str:
     return f"{{{tag}}}" if tag else ""
 
 
-def _note_token(tab_note: TabNote, code: int) -> str:
-    string_number = max(1, min(6, 6 - tab_note.string_idx))
-    return f":{code} {tab_note.fret}.{string_number}{_articulation_suffix(tab_note.note.articulation)}"
+def _strip_legato_suffix(token: str) -> str:
+    for suffix in LEGATO_SUFFIXES:
+        if token.endswith(suffix):
+            return token[: -len(suffix)]
+    return token
 
 
 def _rest_token(code: int) -> str:
@@ -54,11 +66,11 @@ def _alphatex_key_signature(key_name: str) -> str | None:
 
 def _can_use_legato(tab_note: TabNote, prev_tab_note: TabNote | None, prev_end_beat: float, start_beat: float) -> bool:
     art = tab_note.note.articulation
-    if art not in {Articulation.HAMMER_ON, Articulation.PULL_OFF}:
+    if art not in LEGATO_ARTICULATIONS:
         return True
     if prev_tab_note is None:
         return False
-    if start_beat - prev_end_beat > 1e-6:
+    if start_beat - prev_end_beat > LEGATO_BEAT_GAP_TOL:
         return False
     return tab_note.string_idx == prev_tab_note.string_idx
 
@@ -100,14 +112,22 @@ def _bars(tokens: list[tuple[str, float]]) -> list[str]:
     bars: list[str] = []
     current: list[str] = []
     bar_beats = 0.0
+    after_rest = True
     for token, beats in tokens:
         if bar_beats + beats > BAR_BEATS + 1e-9:
             pad = BAR_BEATS - bar_beats
             if pad > 1e-9:
                 current.extend(_rest_token(code) for code in duration_parts(pad))
+                after_rest = True
             bars.append(" ".join(current))
             current = []
             bar_beats = 0.0
+        if token.endswith(" r"):
+            after_rest = True
+        else:
+            if after_rest:
+                token = _strip_legato_suffix(token)
+            after_rest = False
         current.append(token)
         bar_beats += beats
         if bar_beats + 1e-9 >= BAR_BEATS:

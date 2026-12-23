@@ -31,7 +31,7 @@ def test_export_alphatex_uses_optimizer_positions_and_articulations(tmp_path: Pa
         tab_notes=[
             _tab(64, 0.0, 0.5, string_idx=3, fret=9, art=Articulation.VIBRATO),
             _tab(66, 0.5, 0.25, string_idx=3, fret=11, art=Articulation.HAMMER_ON),
-            _tab(69, 0.75, 0.5, string_idx=2, fret=14, art=Articulation.SLIDE_UP),
+            _tab(69, 0.75, 0.5, string_idx=3, fret=14, art=Articulation.SLIDE_UP),
         ],
     )
 
@@ -41,7 +41,7 @@ def test_export_alphatex_uses_optimizer_positions_and_articulations(tmp_path: Pa
     assert '\\title "Test Song"' in text
     assert "\\tempo 120" in text
     assert "\\ts (4 4)" in text
-    assert ":4 9.3{v} :8 11.3{h} :4 14.4{s} :4 r :8 r |" in text
+    assert ":4 9.3{v} :8 11.3{h} :4 14.3{s} :4 r :8 r |" in text
 
 
 def test_export_alphatex_string_mapping_and_rest_gap(tmp_path: Path) -> None:
@@ -59,7 +59,7 @@ def test_export_alphatex_string_mapping_and_rest_gap(tmp_path: Path) -> None:
     text = out.read_text(encoding="utf-8")
 
     assert "\\ks C" in text
-    assert ":4 0.6{s} :4 r :4 12.1 :4 r |" in text
+    assert ":4 0.6 :4 r :4 12.1 :4 r |" in text
 
 
 def test_export_alphatex_default_output_path(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
@@ -81,9 +81,38 @@ def test_export_alphatex_no_legato_across_string_change(tmp_path: Path) -> None:
         tab_notes=[
             _tab(64, 0.0, 0.5, string_idx=2, fret=9),
             _tab(66, 0.5, 0.5, string_idx=1, fret=16, art=Articulation.HAMMER_ON),
+            _tab(69, 1.0, 0.5, string_idx=2, fret=14, art=Articulation.SLIDE_UP),
         ],
     )
 
     text = export_alphatex(score, tmp_path / "legato.tex", bpm=120.0).read_text(encoding="utf-8")
     assert "\\ks Em" in text
-    assert ":4 9.4 :4 16.5 :2 r |" in text
+    assert ":4 9.4 :4 16.5 :4 14.4 :4 r |" in text
+
+
+def test_export_alphatex_strips_legato_after_rest_on_sustained_notes(tmp_path: Path) -> None:
+    # At 120 BPM, 1 beat = 0.5s.
+    # Whole notes after bar-wrap padding (rests inserted at end of bar) must strip {h}/{p}/{s} but keep {v}.
+    # Half notes after an explicit rest must also strip {h}/{p}/{s} while keeping {v}.
+    for art, expected_suffix in (
+        (Articulation.HAMMER_ON, ""),
+        (Articulation.PULL_OFF, ""),
+        (Articulation.SLIDE_UP, ""),
+        (Articulation.SLIDE_DOWN, ""),
+        (Articulation.VIBRATO, "{v}"),
+    ):
+        score = SongScore(
+            title="Standalone",
+            detected_key="C major",
+            suggested_transpose=0,
+            tab_notes=[
+                _tab(64, 0.0, 1.5, string_idx=2, fret=14),  # 3 beats -> leaves 1 beat pad before whole note
+                _tab(66, 1.5, 2.0, string_idx=2, fret=16, art=art),  # wraps to next bar as :1 after :4 r
+                _tab(64, 4.0, 1.0, string_idx=2, fret=14, art=art),  # explicit :2 r before :2
+            ],
+        )
+        text = export_alphatex(score, tmp_path / f"standalone_{art.value}.tex", bpm=120.0).read_text(
+            encoding="utf-8"
+        )
+        assert f":1 16.4{expected_suffix} |" in text
+        assert f":4 r :2 14.4{expected_suffix} :4 r |" in text

@@ -367,3 +367,59 @@ def test_vibrato_suppressed_on_short_notes() -> None:
     assert len(notes) == 1
     assert notes[0].duration_sec < 0.45
     assert notes[0].articulation != Articulation.VIBRATO
+
+
+def test_four_note_alternating_trill_collapses_to_vibrato() -> None:
+    notes = [
+        NoteEvent(midi=69, start_sec=0.00, duration_sec=0.14, confidence=0.9),
+        NoteEvent(midi=71, start_sec=0.16, duration_sec=0.16, confidence=0.9),
+        NoteEvent(midi=69, start_sec=0.35, duration_sec=0.14, confidence=0.9),
+        NoteEvent(midi=71, start_sec=0.52, duration_sec=0.18, confidence=0.9),
+    ]
+
+    collapsed, indices = _collapse_vibrato_trills(notes)
+
+    assert len(collapsed) == 1
+    assert indices == {0}
+    assert collapsed[0].midi == 71
+    assert collapsed[0].start_sec == pytest.approx(0.0)
+    assert collapsed[0].duration_sec == pytest.approx(0.70)
+    assert collapsed[0].articulation == Articulation.VIBRATO
+
+
+def test_three_note_turn_does_not_collapse_to_vibrato() -> None:
+    notes = [
+        NoteEvent(midi=69, start_sec=0.00, duration_sec=0.12, confidence=0.9),
+        NoteEvent(midi=71, start_sec=0.12, duration_sec=0.12, confidence=0.9),
+        NoteEvent(midi=69, start_sec=0.24, duration_sec=0.12, confidence=0.9),
+    ]
+
+    collapsed, indices = _collapse_vibrato_trills(notes)
+
+    assert len(collapsed) == 3
+    assert indices == set()
+
+
+def test_consecutive_low_baritone_notes_not_lifted() -> None:
+    notes = [
+        NoteEvent(midi=60, start_sec=0.0, duration_sec=0.4, confidence=0.9),
+        NoteEvent(midi=48, start_sec=0.4, duration_sec=0.15, confidence=0.9),
+        NoteEvent(midi=48, start_sec=0.55, duration_sec=0.15, confidence=0.9),
+        NoteEvent(midi=60, start_sec=0.7, duration_sec=0.4, confidence=0.9),
+    ]
+
+    assert [n.midi for n in _fix_isolated_octave_drops(notes)] == [60, 48, 48, 60]
+
+    edge_notes = [
+        NoteEvent(midi=48, start_sec=0.0, duration_sec=0.15, confidence=0.9),
+        NoteEvent(midi=60, start_sec=0.15, duration_sec=0.4, confidence=0.9),
+        NoteEvent(midi=48, start_sec=0.55, duration_sec=0.15, confidence=0.9),
+    ]
+    assert [n.midi for n in _fix_isolated_octave_drops(edge_notes)] == [48, 60, 48]
+
+    leap_notes = [
+        NoteEvent(midi=50, start_sec=0.0, duration_sec=0.3, confidence=0.9),
+        NoteEvent(midi=48, start_sec=0.3, duration_sec=0.15, confidence=0.9),
+        NoteEvent(midi=72, start_sec=0.45, duration_sec=0.4, confidence=0.9),
+    ]
+    assert [n.midi for n in _fix_isolated_octave_drops(leap_notes)] == [50, 48, 72]

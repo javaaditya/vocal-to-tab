@@ -17,12 +17,11 @@ VIBRATO_MIN_DURATION_SEC = 0.45
 TRILL_MAX_NOTE_SEC = 0.18
 TRILL_MAX_GAP_SEC = 0.04
 TRILL_MAX_INTERVAL = 2
-TRILL_MIN_NOTES = 3
+TRILL_MIN_NOTES = 4
 LEGATO_MAX_GAP_SEC = 0.02
 OCTAVE_DROP_MAX_DURATION_SEC = 0.25
 OCTAVE_DROP_MIN_SEMITONES = 11.0
 OCTAVE_DROP_MAX_SEMITONES = 13.0
-OCTAVE_REGISTER_TOLERANCE = 5.0
 MAJOR_INTERVALS = frozenset({0, 2, 4, 5, 7, 9, 11})
 MINOR_INTERVALS = frozenset({0, 2, 3, 5, 7, 8, 10})
 
@@ -158,22 +157,20 @@ def _with_note_fields(note: NoteEvent, *, midi: int | None = None, articulation:
 
 
 def _fix_isolated_octave_drops(notes: list[NoteEvent]) -> list[NoteEvent]:
+    if len(notes) < 3:
+        return list(notes)
     out = list(notes)
-    for idx, note in enumerate(out):
+    for idx in range(1, len(notes) - 1):
+        note = notes[idx]
         if note.duration_sec >= OCTAVE_DROP_MAX_DURATION_SEC:
             continue
-        neighbor_midis = [
-            out[j].midi for j in (idx - 1, idx + 1) if 0 <= j < len(out)
-        ]
-        if not neighbor_midis:
-            continue
-        local_median = float(np.median(neighbor_midis))
-        drop = local_median - note.midi
-        if not (OCTAVE_DROP_MIN_SEMITONES <= drop <= OCTAVE_DROP_MAX_SEMITONES):
-            continue
-        lifted = note.midi + 12
-        if abs(lifted - local_median) <= OCTAVE_REGISTER_TOLERANCE:
-            out[idx] = _with_note_fields(note, midi=lifted)
+        prev_drop = notes[idx - 1].midi - note.midi
+        next_drop = notes[idx + 1].midi - note.midi
+        if (
+            OCTAVE_DROP_MIN_SEMITONES <= prev_drop <= OCTAVE_DROP_MAX_SEMITONES
+            and OCTAVE_DROP_MIN_SEMITONES <= next_drop <= OCTAVE_DROP_MAX_SEMITONES
+        ):
+            out[idx] = _with_note_fields(note, midi=note.midi + 12)
     return out
 
 
