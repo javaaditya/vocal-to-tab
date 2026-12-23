@@ -1,4 +1,4 @@
-from __future__ import annotations
+﻿from __future__ import annotations
 
 import numpy as np
 
@@ -15,8 +15,9 @@ STRING_COSTS: dict[str, tuple[float, ...]] = {
 }
 
 OPEN_STRING_PENALTY = 12.0
-JUMP_THRESHOLD = 4
-JUMP_PENALTY = 8.0
+JUMP_THRESHOLD = 3
+JUMP_PENALTY = 14.0
+JUMP_EXTRA_PER_FRET = 5.0
 UNPLAYABLE_PENALTY = 60.0
 
 
@@ -32,7 +33,12 @@ def _candidates(
         cost = string_costs[string_idx]
         if fret == 0:
             cost += OPEN_STRING_PENALTY
-        cost += 0.15 * abs(fret - 7)
+        cost += 0.35 * abs(fret - 7)
+        # mild bias toward middle-of-neck comfort box
+        if fret < COMFORT_FRET_MIN:
+            cost += 0.4 * (COMFORT_FRET_MIN - fret)
+        elif fret > COMFORT_FRET_MAX + 3:
+            cost += 0.2 * (fret - (COMFORT_FRET_MAX + 3))
         if literal_fret != fret:
             cost += UNPLAYABLE_PENALTY
         candidates.append((string_idx, fret, cost))
@@ -42,9 +48,9 @@ def _candidates(
 def _transition_cost(prev: tuple[int, int], curr: tuple[int, int]) -> float:
     fret_delta = abs(curr[1] - prev[1])
     string_delta = abs(curr[0] - prev[0])
-    cost = fret_delta + 1.5 * string_delta
+    cost = fret_delta + 2.0 * string_delta
     if fret_delta > JUMP_THRESHOLD:
-        cost += JUMP_PENALTY + 3.0 * (fret_delta - JUMP_THRESHOLD)
+        cost += JUMP_PENALTY + JUMP_EXTRA_PER_FRET * (fret_delta - JUMP_THRESHOLD)
     return cost
 
 

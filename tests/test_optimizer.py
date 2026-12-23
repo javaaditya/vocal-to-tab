@@ -1,4 +1,4 @@
-from __future__ import annotations
+﻿from __future__ import annotations
 
 from vocal_to_tab.core.optimizer import optimize_fretboard
 from vocal_to_tab.models import NoteEvent
@@ -52,3 +52,13 @@ def test_unknown_profile_raises() -> None:
 
     with pytest.raises(ValueError):
         optimize_fretboard([note(64)], tone_profile="unknown")
+
+
+def test_same_pitch_stays_in_hand_box() -> None:
+    # E3 (52) surrounded by F#3/G#3 in a phrase should not jump to a far string.
+    notes = [note(54, 0.0), note(52, 0.4), note(56, 0.8), note(52, 1.2), note(54, 1.6)]
+    tab_notes, _ = optimize_fretboard(notes, tone_profile="warm")
+    e3_tabs = [t for t in tab_notes if t.note.midi == 52]
+    assert {t.string_idx for t in e3_tabs} == {1}
+    assert {t.fret for t in e3_tabs} == {7}
+    assert max(abs(b.fret - a.fret) for a, b in zip(tab_notes, tab_notes[1:])) <= 3
