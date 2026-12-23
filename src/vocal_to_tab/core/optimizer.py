@@ -19,6 +19,18 @@ JUMP_THRESHOLD = 3
 JUMP_PENALTY = 14.0
 JUMP_EXTRA_PER_FRET = 5.0
 UNPLAYABLE_PENALTY = 60.0
+LOW_STRING_PENALTY = 1.5
+LOW_STRING_INDICES = frozenset({0, 1})
+MID_STRING_INDICES = (2, 3, 4)
+MID_STRING_FRET_MAX = 12
+
+
+def _has_mid_string_equivalent(midi: int, tuning: tuple[int, ...]) -> bool:
+    return any(
+        0 <= midi - tuning[string_idx] <= MID_STRING_FRET_MAX
+        for string_idx in MID_STRING_INDICES
+        if string_idx < len(tuning)
+    )
 
 
 def _candidates(
@@ -27,12 +39,15 @@ def _candidates(
     string_costs: tuple[float, ...],
 ) -> list[tuple[int, int, float]]:
     candidates: list[tuple[int, int, float]] = []
+    prefer_mid_strings = _has_mid_string_equivalent(note.midi, tuning)
     for string_idx, open_midi in enumerate(tuning):
         literal_fret = note.midi - open_midi
         fret = max(0, min(MAX_FRET, literal_fret))
         cost = string_costs[string_idx]
         if fret == 0:
             cost += OPEN_STRING_PENALTY
+        if prefer_mid_strings and string_idx in LOW_STRING_INDICES:
+            cost += LOW_STRING_PENALTY
         cost += 0.35 * abs(fret - 7)
         # mild bias toward middle-of-neck comfort box
         if fret < COMFORT_FRET_MIN:

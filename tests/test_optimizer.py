@@ -62,3 +62,16 @@ def test_same_pitch_stays_in_hand_box() -> None:
     assert {t.string_idx for t in e3_tabs} == {1}
     assert {t.fret for t in e3_tabs} == {7}
     assert max(abs(b.fret - a.fret) for a, b in zip(tab_notes, tab_notes[1:])) <= 3
+
+
+def test_mid_string_preference_over_low_strings() -> None:
+    notes = [note(53, start=i * 0.4) for i in range(3)]
+    tab_notes, _ = optimize_fretboard(notes, tone_profile="warm")
+    assert all(t.string_idx in (2, 3, 4) for t in tab_notes)
+    assert all(0 <= t.fret <= 12 for t in tab_notes)
+
+
+def test_low_string_still_used_when_no_mid_equivalent() -> None:
+    tab_notes, _ = optimize_fretboard([note(40)], tone_profile="warm")
+    assert tab_notes[0].string_idx == 0
+    assert tab_notes[0].fret == 0

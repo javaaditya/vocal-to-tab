@@ -1,15 +1,103 @@
 from __future__ import annotations
 
+from typing import Literal
+
 import librosa
 import numpy as np
 
+PitchBackend = Literal["pyin", "torchcrepe"]
+CREPE_SAMPLE_RATE = 16000
+CREPE_HOP_LENGTH = 160
+CREPE_FMIN = 65.0
+CREPE_FMAX = 1046.0
 
-def extract_pitch(
-    audio_path: str,
-    sr: int = 22050,
-    hop_length: int = 512,
+
+def preprocess_for_pyin(y: np.ndarray, mu: float = 4.0) -> np.ndarray:
+    y = np.asarray(y, dtype=float)
+    if y.size == 0:
+        return y
+    y = librosa.util.normalize(y)
+    y = np.sign(y) * np.log1p(mu * np.abs(y)) / np.log1p(mu)
+    peak = float(np.max(np.abs(y))) if y.size else 0.0
+    if peak > 0:
+        y = y / peak
+    return y
+
+
+def _frame_rms(y: np.ndarray, hop_length: int, n_frames: int) -> np.ndarray:
+    rms = librosa.feature.rms(y=y, hop_length=hop_length, center=True)[0]
+    if len(rms) < n_frames:
+        rms = np.pad(rms, (0, n_frames - len(rms)), mode="edge")
+    return rms[:n_frames]
+
+
+def recover_soft_pitch_frames(
+    f0_hz: np.ndarray,
+    voiced_probs: np.ndarray,
+    rms: np.ndarray,
+    *,
+    prob_floor: float = 0.35,
+    rms_percentile: float = 20.0,
+    min_rms_ratio: float = 1.05,
+    neighbor_radius: int = 2,
+) -> tuple[np.ndarray, np.ndarray]:
+    f0 = np.asarray(f0_hz, dtype=float).copy()
+    probs = np.asarray(voiced_probs, dtype=float).copy()
+    energy = np.asarray(rms, dtype=float)
+    n = min(len(f0), len(probs), len(energy))
+    if n == 0:
+        return f0, probs
+
+    finite_rms = energy[np.isfinite(energy)]
+    active = finite_rms[finite_rms > 0]
+    if active.size == 0:
+        return f0, probs
+    noise_floor = float(np.percentile(active, rms_percentile))
+    energy_gate = noise_floor * min_rms_ratio if noise_floor > 0 else 0.0
+
+    voiced = np.isfinite(f0) & (f0 > 0) & np.isfinite(probs) & (probs >= prob_floor)
+    for i in range(n):
+        if voiced[i]:
+            continue
+        if not np.isfinite(energy[i]) or energy[i] < energy_gate:
+            continue
+        left = None
+        right = None
+        for j in range(i - 1, max(-1, i - neighbor_radius - 1), -1):
+            if voiced[j]:
+                left = j
+                break
+        for j in range(i + 1, min(n, i + neighbor_radius + 1)):
+            if voiced[j]:
+                right = j
+                break
+        if left is None and right is None:
+            continue
+
+        if left is not None and right is not None:
+            span = right - left
+            t = (i - left) / span if span else 0.0
+            interp_f0 = float(f0[left] + t * (f0[right] - f0[left]))
+            support = min(float(probs[left]), float(probs[right]))
+        else:
+            src = left if left is not None else right
+            assert src is not None
+            interp_f0 = float(f0[src])
+            support = float(probs[src])
+
+        if not np.isfinite(interp_f0) or interp_f0 <= 0:
+            continue
+        f0[i] = interp_f0
+        probs[i] = max(float(probs[i]) if np.isfinite(probs[i]) else 0.0, min(0.55, support * 0.8))
+    return f0, probs
+
+
+def _extract_pitch_pyin(
+    y: np.ndarray,
+    sr: int,
+    hop_length: int,
 ) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
-    y, sr = librosa.load(audio_path, sr=sr, mono=True)
+    y = preprocess_for_pyin(y)
     f0, _voiced_flag, voiced_probs = librosa.pyin(
         y,
         fmin=librosa.note_to_hz("E2"),
@@ -18,7 +106,75 @@ def extract_pitch(
         hop_length=hop_length,
     )
     times = librosa.times_like(f0, sr=sr, hop_length=hop_length)
+    rms = _frame_rms(y, hop_length=hop_length, n_frames=len(f0))
+    f0, voiced_probs = recover_soft_pitch_frames(f0, voiced_probs, rms)
     return times, f0, voiced_probs
+
+
+def _torchcrepe_predict(y_16k: np.ndarray) -> tuple[np.ndarray, np.ndarray]:
+    import torch
+    import torchcrepe
+
+    audio = torch.tensor(np.asarray(y_16k, dtype=np.float32)[np.newaxis, :], dtype=torch.float32)
+    f0, periodicity = torchcrepe.predict(
+        audio,
+        CREPE_SAMPLE_RATE,
+        CREPE_HOP_LENGTH,
+        fmin=CREPE_FMIN,
+        fmax=CREPE_FMAX,
+        model="full",
+        batch_size=1024,
+        device = ("xpu"
+        if hasattr(torch, "xpu") and torch.xpu.is_available()
+        else "cpu"),
+        decoder=torchcrepe.decode.viterbi,
+        return_periodicity=True,
+        pad=True,
+    )
+    periodicity = torchcrepe.filter.median(periodicity, 3)
+    f0 = f0.squeeze(0).detach().cpu().numpy().astype(float)
+    periodicity = periodicity.squeeze(0).detach().cpu().numpy().astype(float)
+    return f0, periodicity
+
+
+def _extract_pitch_torchcrepe(y: np.ndarray, sr: int) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
+    y = np.asarray(y, dtype=float)
+    if y.size == 0:
+        return np.array([], dtype=float), np.array([], dtype=float), np.array([], dtype=float)
+    y = librosa.util.normalize(y)
+    if sr != CREPE_SAMPLE_RATE:
+        y = librosa.resample(y, orig_sr=sr, target_sr=CREPE_SAMPLE_RATE)
+    f0, periodicity = _torchcrepe_predict(y)
+    times = np.arange(len(f0), dtype=float) * (CREPE_HOP_LENGTH / float(CREPE_SAMPLE_RATE))
+    return times, f0, periodicity
+
+
+def extract_pitch(
+    audio_path: str,
+    sr: int = 22050,
+    hop_length: int = 512,
+    *,
+    backend: PitchBackend = "torchcrepe",
+    pre_emphasis: bool = True,
+) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
+    y, sr = librosa.load(audio_path, sr=sr, mono=True)
+    if backend == "torchcrepe":
+        return _extract_pitch_torchcrepe(y, sr)
+    if backend == "pyin":
+        if pre_emphasis:
+            return _extract_pitch_pyin(y, sr=sr, hop_length=hop_length)
+        f0, _voiced_flag, voiced_probs = librosa.pyin(
+            y,
+            fmin=librosa.note_to_hz("E2"),
+            fmax=librosa.note_to_hz("E6"),
+            sr=sr,
+            hop_length=hop_length,
+        )
+        times = librosa.times_like(f0, sr=sr, hop_length=hop_length)
+        rms = _frame_rms(y, hop_length=hop_length, n_frames=len(f0))
+        f0, voiced_probs = recover_soft_pitch_frames(f0, voiced_probs, rms)
+        return times, f0, voiced_probs
+    raise ValueError(f"Unsupported pitch backend: {backend}")
 
 
 def normalize_bpm(bpm: float) -> float:

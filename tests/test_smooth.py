@@ -1,9 +1,12 @@
 ﻿from __future__ import annotations
 
 import numpy as np
+import pytest
 
 from vocal_to_tab.core.key import detect_key, normalize_key_name
 from vocal_to_tab.core.smooth import (
+    _collapse_vibrato_trills,
+    _fix_isolated_octave_drops,
     allowed_pitch_classes_for_key,
     frames_to_notes,
     hz_to_midi,
@@ -258,3 +261,109 @@ def test_explicit_conf_thresh_override() -> None:
     assert len(notes) == 1
     assert notes[0].duration_sec < 0.25
 
+
+def test_short_phrase_start_in_key_survives() -> None:
+    times = np.arange(0.0, 0.6, 0.02)
+    probs = np.zeros(len(times))
+    f0 = np.full(len(times), np.nan)
+
+    quiet = (times >= 0.0) & (times < 0.12)  # low-confidence phrase opening
+    f0[quiet] = 440.0  # A4, in A minor
+    probs[quiet] = 0.30
+
+    gap = (times >= 0.12) & (times < 0.3)
+    f0[gap] = np.nan
+    probs[gap] = 0.02
+
+    loud = times >= 0.3
+    f0[loud] = 493.88  # B4
+    probs[loud] = 0.9
+
+    notes = frames_to_notes(times, f0, probs, allowed_pitch_classes=allowed_pitch_classes_for_key("A minor"))
+
+    assert [n.midi for n in notes[:2]] == [69, 71]
+    assert notes[0].start_sec == 0.0
+    assert notes[0].confidence == 0.3
+
+
+
+def test_alternating_trill_collapses_to_sustained_vibrato() -> None:
+    notes = [
+        NoteEvent(midi=69, start_sec=0.0 + i * 0.10, duration_sec=0.10, confidence=0.9)
+        for i in range(8)
+    ]
+    for i in (1, 3, 5, 7):
+        notes[i].midi = 70
+
+    collapsed, indices = _collapse_vibrato_trills(notes)
+
+    assert len(collapsed) == 1
+    assert 0 in indices
+    assert collapsed[0].midi == 69
+    assert collapsed[0].start_sec == 0.0
+    assert collapsed[0].duration_sec == pytest.approx(0.8)
+    assert collapsed[0].articulation == Articulation.VIBRATO
+
+
+def test_frames_to_notes_collapses_whole_tone_vibrato_trill() -> None:
+    times = np.arange(0.0, 0.8, 0.01)
+    f0 = np.full(len(times), 440.0)
+    probs = np.full(len(times), 0.9)
+    for k in range(8):
+        f0[k * 8 : (k + 1) * 8] = 440.0 if k % 2 == 0 else 493.88
+
+    notes = frames_to_notes(times, f0, probs, min_duration_ms=45.0)
+
+    assert len(notes) == 1
+    assert notes[0].midi == 69
+    assert notes[0].duration_sec >= 0.7
+    assert notes[0].articulation == Articulation.VIBRATO
+
+
+def test_isolated_octave_drop_lifted_into_local_register() -> None:
+    notes = [
+        NoteEvent(midi=72, start_sec=0.0, duration_sec=0.4, confidence=0.9),
+        NoteEvent(midi=60, start_sec=0.4, duration_sec=0.12, confidence=0.7),
+        NoteEvent(midi=71, start_sec=0.52, duration_sec=0.4, confidence=0.9),
+    ]
+
+    fixed = _fix_isolated_octave_drops(notes)
+
+    assert [n.midi for n in fixed] == [72, 72, 71]
+    assert fixed[1].start_sec == 0.4
+    assert fixed[1].duration_sec == 0.12
+
+
+def test_long_low_note_not_lifted_as_octave_drop() -> None:
+    notes = [
+        NoteEvent(midi=72, start_sec=0.0, duration_sec=0.3, confidence=0.9),
+        NoteEvent(midi=60, start_sec=0.3, duration_sec=0.4, confidence=0.9),
+        NoteEvent(midi=71, start_sec=0.7, duration_sec=0.3, confidence=0.9),
+    ]
+
+    assert [n.midi for n in _fix_isolated_octave_drops(notes)] == [72, 60, 71]
+
+
+def test_frames_to_notes_corrects_octave_drop() -> None:
+    times = np.arange(0.0, 0.8, 0.01)
+    f0 = np.full(len(times), 493.88)
+    probs = np.full(len(times), 0.9)
+    f0[(times >= 0.2) & (times < 0.28)] = 246.94
+
+    notes = frames_to_notes(times, f0, probs, min_duration_ms=45.0)
+
+    assert len(notes) == 1
+    assert notes[0].midi == 71
+    assert notes[0].duration_sec == pytest.approx(0.8)
+
+
+def test_vibrato_suppressed_on_short_notes() -> None:
+    times = np.arange(0.0, 0.4, 0.01)
+    f0 = 440.0 * (2 ** ((30 * np.sin(2 * np.pi * 6 * times)) / 1200.0))
+    probs = np.full(len(times), 0.9)
+
+    notes = frames_to_notes(times, f0, probs)
+
+    assert len(notes) == 1
+    assert notes[0].duration_sec < 0.45
+    assert notes[0].articulation != Articulation.VIBRATO

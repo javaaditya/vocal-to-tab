@@ -13,7 +13,7 @@ def test_run_requires_no_optional_flags(tmp_path: pytest.TempPathFactory, monkey
     f0 = np.full(len(times), 440.0)
     f0[times >= 0.4] = 493.88
     probs = np.full(len(times), 0.9)
-    monkeypatch.setattr("vocal_to_tab.__main__.extract_pitch", lambda _path: (times, f0, probs))
+    monkeypatch.setattr("vocal_to_tab.__main__.extract_pitch", lambda _path, **_kwargs: (times, f0, probs))
     monkeypatch.setattr("vocal_to_tab.__main__.estimate_tempo", lambda _path: 92.0)
 
     out = tmp_path / "auto.mid"

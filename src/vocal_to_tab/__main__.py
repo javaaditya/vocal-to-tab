@@ -34,6 +34,7 @@ def main(argv: list[str] | None = None) -> int:
     run_parser = subparsers.add_parser("run", help="Run Stages 1-3 on a vocal audio file")
     run_parser.add_argument("audio_path", type=str)
     run_parser.add_argument("--style", choices=("warm", "bright"), default="warm")
+    run_parser.add_argument("--backend", choices=("torchcrepe", "pyin"), default="torchcrepe")
     run_parser.add_argument("--out", type=str, default=None, help="Optional MIDI output path")
     run_parser.add_argument("--title", type=str, default=None)
 
@@ -54,7 +55,7 @@ def main(argv: list[str] | None = None) -> int:
         explicit_key = normalize_key_name(args.key) if args.key else None
         snap = True if args.snap is None else args.snap
         allowed = allowed_pitch_classes_for_key(explicit_key) if explicit_key and snap else None
-        times, f0_hz, voiced_probs = extract_pitch(args.audio_path)
+        times, f0_hz, voiced_probs = extract_pitch(args.audio_path, backend=args.backend)
         note_kwargs = {"conf_thresh": args.conf, "min_duration_ms": args.min_ms}
         notes = frames_to_notes(times, f0_hz, voiced_probs, allowed_pitch_classes=allowed, **note_kwargs)
         bpm = args.bpm if args.bpm is not None and args.bpm > 0 else estimate_tempo(args.audio_path)
@@ -79,6 +80,7 @@ def main(argv: list[str] | None = None) -> int:
         sign = "+" if suggested_transpose > 0 else ""
         print(f"Title: {title}")
         print(f"Style: {args.style}")
+        print(f"Backend: {args.backend}")
         print(f"Auto-detected BPM: {bpm:.1f}" if args.bpm is None else f"BPM (override): {bpm:.1f}")
         print(f"Auto-detected key: {key}" if explicit_key is None else f"Key (override): {key}")
         print(f"Notes: {len(tab_notes)}")

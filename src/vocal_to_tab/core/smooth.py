@@ -13,6 +13,16 @@ ADAPTIVE_FLOOR = 0.25
 ADAPTIVE_ONSET_MIN = 0.30
 ADAPTIVE_ONSET_MAX = 0.50
 ADAPTIVE_ONSET_PERCENTILE = 20.0
+VIBRATO_MIN_DURATION_SEC = 0.45
+TRILL_MAX_NOTE_SEC = 0.18
+TRILL_MAX_GAP_SEC = 0.04
+TRILL_MAX_INTERVAL = 2
+TRILL_MIN_NOTES = 3
+LEGATO_MAX_GAP_SEC = 0.02
+OCTAVE_DROP_MAX_DURATION_SEC = 0.25
+OCTAVE_DROP_MIN_SEMITONES = 11.0
+OCTAVE_DROP_MAX_SEMITONES = 13.0
+OCTAVE_REGISTER_TOLERANCE = 5.0
 MAJOR_INTERVALS = frozenset({0, 2, 4, 5, 7, 9, 11})
 MINOR_INTERVALS = frozenset({0, 2, 3, 5, 7, 8, 10})
 
@@ -80,7 +90,7 @@ def snap_to_scale(notes: list[NoteEvent], key_name: str) -> list[NoteEvent]:
 
 
 def _has_vibrato(hz_values: list[float], duration_sec: float) -> bool:
-    if duration_sec <= 0.35 or len(hz_values) < 6:
+    if duration_sec < VIBRATO_MIN_DURATION_SEC or len(hz_values) < 6:
         return False
     arr = np.asarray(hz_values, dtype=float)
     arr = arr[np.isfinite(arr) & (arr > 0)]
@@ -137,6 +147,100 @@ def _merge_same_notes(notes: list[NoteEvent]) -> list[NoteEvent]:
     return merged
 
 
+def _with_note_fields(note: NoteEvent, *, midi: int | None = None, articulation: Articulation | None = None) -> NoteEvent:
+    return NoteEvent(
+        midi=note.midi if midi is None else midi,
+        start_sec=note.start_sec,
+        duration_sec=note.duration_sec,
+        confidence=note.confidence,
+        articulation=note.articulation if articulation is None else articulation,
+    )
+
+
+def _fix_isolated_octave_drops(notes: list[NoteEvent]) -> list[NoteEvent]:
+    out = list(notes)
+    for idx, note in enumerate(out):
+        if note.duration_sec >= OCTAVE_DROP_MAX_DURATION_SEC:
+            continue
+        neighbor_midis = [
+            out[j].midi for j in (idx - 1, idx + 1) if 0 <= j < len(out)
+        ]
+        if not neighbor_midis:
+            continue
+        local_median = float(np.median(neighbor_midis))
+        drop = local_median - note.midi
+        if not (OCTAVE_DROP_MIN_SEMITONES <= drop <= OCTAVE_DROP_MAX_SEMITONES):
+            continue
+        lifted = note.midi + 12
+        if abs(lifted - local_median) <= OCTAVE_REGISTER_TOLERANCE:
+            out[idx] = _with_note_fields(note, midi=lifted)
+    return out
+
+
+def _trill_run_end(notes: list[NoteEvent], start: int) -> int:
+    if notes[start].duration_sec > TRILL_MAX_NOTE_SEC + 1e-9:
+        return start + 1
+    pitch_a = notes[start].midi
+    pitch_b: int | None = None
+    end = start + 1
+    while end < len(notes):
+        prev = notes[end - 1]
+        curr = notes[end]
+        if curr.duration_sec > TRILL_MAX_NOTE_SEC + 1e-9:
+            break
+        gap = curr.start_sec - (prev.start_sec + prev.duration_sec)
+        if gap < -1e-6 or gap > TRILL_MAX_GAP_SEC + 1e-9:
+            break
+        if curr.midi == prev.midi:
+            break
+        if pitch_b is None:
+            pitch_b = curr.midi
+            if abs(pitch_b - pitch_a) > TRILL_MAX_INTERVAL:
+                break
+        else:
+            expected = pitch_a if prev.midi == pitch_b else pitch_b
+            if curr.midi != expected:
+                break
+        end += 1
+    return end
+
+
+def _collapse_vibrato_trills(notes: list[NoteEvent]) -> tuple[list[NoteEvent], set[int]]:
+    out: list[NoteEvent] = []
+    collapsed_indices: set[int] = set()
+    idx = 0
+    while idx < len(notes):
+        end = _trill_run_end(notes, idx)
+        if end - idx >= TRILL_MIN_NOTES:
+            run = notes[idx:end]
+            duration_by_midi: dict[int, float] = {}
+            for note in run:
+                duration_by_midi[note.midi] = duration_by_midi.get(note.midi, 0.0) + note.duration_sec
+            median_midi = int(np.floor(float(np.median([note.midi for note in run]))))
+            dominant = max(
+                duration_by_midi,
+                key=lambda midi: (duration_by_midi[midi], -abs(midi - median_midi)),
+            )
+            total_duration = run[-1].start_sec + run[-1].duration_sec - run[0].start_sec
+            weight = sum(note.duration_sec for note in run)
+            confidence = sum(note.confidence * note.duration_sec for note in run) / weight if weight > 0 else 0.0
+            out.append(
+                NoteEvent(
+                    midi=dominant,
+                    start_sec=run[0].start_sec,
+                    duration_sec=total_duration,
+                    confidence=confidence,
+                    articulation=Articulation.VIBRATO,
+                )
+            )
+            collapsed_indices.add(len(out) - 1)
+            idx = end
+        else:
+            out.append(notes[idx])
+            idx += 1
+    return out, collapsed_indices
+
+
 def frames_to_notes(
     times: np.ndarray,
     f0_hz: np.ndarray,
@@ -159,15 +263,26 @@ def frames_to_notes(
     voiced_indices: list[int] = []
     voiced_midis: list[int] = []
     note_active = False
+    last_voiced_idx: int | None = None
+    soft_phrase_floor = max(0.20, sustain_thresh - 0.10)
     for i in range(n):
         hz = f0_hz[i]
         prob = voiced_probs[i]
         thresh = start_thresh if not note_active else sustain_thresh
         voiced = np.isfinite(hz) and hz > 0.0 and np.isfinite(prob) and prob >= thresh
+        if not voiced and np.isfinite(hz) and hz > 0.0 and np.isfinite(prob) and prob >= soft_phrase_floor:
+            gap_frames = i if last_voiced_idx is None else (i - last_voiced_idx - 1)
+            gap_sec = gap_frames * frame_step
+            midi = hz_to_midi(float(hz))
+            in_key = allowed_pitch_classes is None or (midi % 12) in allowed_pitch_classes
+            is_phrase_start = (not note_active) and (last_voiced_idx is None or gap_sec >= 0.18)
+            if is_phrase_start and in_key:
+                voiced = True
         note_active = bool(voiced)
         if voiced:
             voiced_indices.append(i)
             voiced_midis.append(hz_to_midi(float(hz)))
+            last_voiced_idx = i
     frame_midis = dict(zip(voiced_indices, _median_filter_voiced(voiced_midis)))
 
     raw_segments: list[dict[str, object]] = []
@@ -289,13 +404,23 @@ def frames_to_notes(
                     prev_seg["hz"] = list(prev_seg["hz"]) + list(nxt_seg["hz"])  # type: ignore[arg-type]
                     i = j + 2
                     continue
+            seg_conf = float(np.mean(seg["confs"])) if seg["confs"] else 0.0  # type: ignore[arg-type]
+            seg_midi = int(seg["midi"])
+            in_key = allowed_pitch_classes is None or (seg_midi % 12) in allowed_pitch_classes
+            phrase_gap = 999.0 if prev_seg is None else _raw_gap(prev_seg, seg, times, frame_step)
+            is_phrase_start = prev_seg is None or phrase_gap >= 0.18
+            soft_but_plausible = seg_conf >= max(0.20, sustain_thresh - 0.10)
+            if is_phrase_start and in_key and soft_but_plausible and seg_dur >= 0.025:
+                collapsed.append(dict(seg))
+                i = j + 1
+                continue
             i = j + 1
             continue
         collapsed.append(dict(seg))
         i += 1
 
     notes: list[NoteEvent] = []
-    for seg in collapsed:
+    for seg_idx, seg in enumerate(collapsed):
         note = _segment_to_note(
             midi=int(seg["midi"]),
             start_idx=int(seg["start_idx"]),
@@ -305,7 +430,18 @@ def frames_to_notes(
             times=times,
             frame_step=frame_step,
         )
-        if note.duration_sec * 1000.0 + 1e-9 < min_duration_ms:
+        min_ms = min_duration_ms
+        if note.duration_sec * 1000.0 + 1e-9 < min_ms:
+            prev_end_sec = None
+            if seg_idx > 0:
+                prev = collapsed[seg_idx - 1]
+                prev_end_sec = float(times[int(prev["end_idx"])]) + frame_step
+            is_phrase_start = prev_end_sec is None or (note.start_sec - prev_end_sec) >= 0.18
+            in_key = allowed_pitch_classes is None or (note.midi % 12) in allowed_pitch_classes
+            soft_but_plausible = note.confidence >= max(0.20, sustain_thresh - 0.10)
+            if is_phrase_start and in_key and soft_but_plausible and note.duration_sec * 1000.0 >= 25.0:
+                min_ms = 25.0
+        if note.duration_sec * 1000.0 + 1e-9 < min_ms:
             continue
         incoming_from = seg.get("_incoming_slide_from")
         if incoming_from is not None:
@@ -325,17 +461,20 @@ def frames_to_notes(
         ]
 
     merged = _merge_same_notes(notes)
+    merged = _merge_same_notes(_fix_isolated_octave_drops(merged))
+    merged, collapsed_vibrato_indices = _collapse_vibrato_trills(merged)
 
-    # Post-pass for hammer-on / pull-off on fast legato adjacent notes.
     for idx in range(1, len(merged)):
+        if idx in collapsed_vibrato_indices or (idx - 1) in collapsed_vibrato_indices:
+            continue
         prev = merged[idx - 1]
         curr = merged[idx]
         gap = curr.start_sec - (prev.start_sec + prev.duration_sec)
         interval = curr.midi - prev.midi
         if (
             curr.articulation == Articulation.NONE
-            and gap <= max(frame_step * 2.0, 0.03)
-            and 1 <= abs(interval) <= 2
+            and gap <= LEGATO_MAX_GAP_SEC + 1e-9
+            and 1 <= abs(interval) <= TRILL_MAX_INTERVAL
             and prev.duration_sec >= 0.05
             and curr.duration_sec >= 0.05
         ):

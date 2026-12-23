@@ -58,7 +58,8 @@ def test_export_alphatex_string_mapping_and_rest_gap(tmp_path: Path) -> None:
     out = export_alphatex(score, tmp_path / "gap.tex", bpm=120.0)
     text = out.read_text(encoding="utf-8")
 
-    assert ":4 0.6{s} :4 r :4 12.1{h} :4 r |" in text
+    assert "\\ks C" in text
+    assert ":4 0.6{s} :4 r :4 12.1 :4 r |" in text
 
 
 def test_export_alphatex_default_output_path(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
@@ -70,3 +71,19 @@ def test_export_alphatex_default_output_path(tmp_path: Path, monkeypatch: pytest
     assert out == Path("output") / "My Tune.tex"
     assert out.exists()
     assert ":1 r |" in out.read_text(encoding="utf-8")
+
+
+def test_export_alphatex_no_legato_across_string_change(tmp_path: Path) -> None:
+    score = SongScore(
+        title="Legato",
+        detected_key="E minor",
+        suggested_transpose=0,
+        tab_notes=[
+            _tab(64, 0.0, 0.5, string_idx=2, fret=9),
+            _tab(66, 0.5, 0.5, string_idx=1, fret=16, art=Articulation.HAMMER_ON),
+        ],
+    )
+
+    text = export_alphatex(score, tmp_path / "legato.tex", bpm=120.0).read_text(encoding="utf-8")
+    assert "\\ks Em" in text
+    assert ":4 9.4 :4 16.5 :2 r |" in text

@@ -2,6 +2,7 @@ from __future__ import annotations
 
 from pathlib import Path
 
+from vocal_to_tab.core.key import normalize_key_name
 from vocal_to_tab.core.quantize import (
     duration_parts,
     floor_duration_code,
@@ -14,7 +15,7 @@ BAR_BEATS = 4.0
 ARTICULATION_TAGS = {
     Articulation.VIBRATO: "v",
     Articulation.HAMMER_ON: "h",
-    Articulation.PULL_OFF: "h",
+    Articulation.PULL_OFF: "p",
     Articulation.SLIDE_UP: "s",
     Articulation.SLIDE_DOWN: "s",
 }
@@ -38,10 +39,45 @@ def _rest_token(code: int) -> str:
     return f":{code} r"
 
 
+def _alphatex_key_signature(key_name: str) -> str | None:
+    if not key_name or key_name == "N/A":
+        return None
+    try:
+        canonical = normalize_key_name(key_name)
+    except ValueError:
+        return None
+    tonic, mode = canonical.split()
+    if mode == "minor":
+        return f"{tonic}m"
+    return tonic
+
+
+def _can_use_legato(tab_note: TabNote, prev_tab_note: TabNote | None, prev_end_beat: float, start_beat: float) -> bool:
+    art = tab_note.note.articulation
+    if art not in {Articulation.HAMMER_ON, Articulation.PULL_OFF}:
+        return True
+    if prev_tab_note is None:
+        return False
+    if start_beat - prev_end_beat > 1e-6:
+        return False
+    return tab_note.string_idx == prev_tab_note.string_idx
+
+
+def _note_token(tab_note: TabNote, code: int, prev_tab_note: TabNote | None, prev_end_beat: float, start_beat: float) -> str:
+    string_number = max(1, min(6, 6 - tab_note.string_idx))
+    art = tab_note.note.articulation
+    suffix = ""
+    if art != Articulation.NONE and _can_use_legato(tab_note, prev_tab_note, prev_end_beat, start_beat):
+        suffix = _articulation_suffix(art)
+    return f":{code} {tab_note.fret}.{string_number}{suffix}"
+
+
 def _beat_tokens(score: SongScore, bpm: float) -> list[tuple[str, float]]:
     quantized = quantize_notes([tab.note for tab in score.tab_notes], bpm)
     tokens: list[tuple[str, float]] = []
     cursor = 0.0
+    prev_tab_note: TabNote | None = None
+    prev_end_beat = 0.0
     for idx, (q, tab_note) in enumerate(zip(quantized, score.tab_notes)):
         start = max(q.start_beat, cursor)
         for code in duration_parts(quantize_beats(start - cursor)):
@@ -53,8 +89,10 @@ def _beat_tokens(score: SongScore, bpm: float) -> list[tuple[str, float]]:
             if available > 0 and duration_beats > available:
                 code = floor_duration_code(available)
                 duration_beats = BAR_BEATS / code
-        tokens.append((_note_token(tab_note, code), duration_beats))
-        cursor = start + duration_beats
+        tokens.append((_note_token(tab_note, code, prev_tab_note, prev_end_beat, start), duration_beats))
+        prev_tab_note = tab_note
+        prev_end_beat = start + duration_beats
+        cursor = prev_end_beat
     return tokens
 
 
@@ -94,9 +132,11 @@ def export_alphatex(
     lines = [
         f'\\title "{_escape_title(score.title or "Untitled")}"',
         f"\\tempo {bpm:g}",
-        ".",
-        "\\ts (4 4)",
     ]
+    key_sig = _alphatex_key_signature(score.detected_key)
+    if key_sig:
+        lines.append(f"\\ks {key_sig}")
+    lines.extend([".", "\\ts (4 4)"])
     lines.extend(_bars(_beat_tokens(score, bpm)))
     path.write_text("\n".join(lines) + "\n", encoding="utf-8")
     return path
