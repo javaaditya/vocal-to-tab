@@ -1,10 +1,25 @@
+"""Pass B: multi-signal boundary detection on top of continuous Pass A features.
+
+The syllable path never rounds pitch to MIDI until a note's stable pitch center
+is measured, and never quantizes times: ``start_sec`` / ``duration_sec`` stay
+continuous and beat-grid quantization happens only at export.
+"""
 from __future__ import annotations
 
 from collections import Counter
 from dataclasses import dataclass
+from math import log10
 
 import numpy as np
 
+from vocal_to_tab.core.acoustic import (
+    AcousticFrameData,
+    PassAFeatures,
+    RMS_EPS,
+    _rolling_median,
+    compute_pass_a_features,
+    pass_a_from_arrays,
+)
 from vocal_to_tab.core.gaps import GapClass, GapClassifierConfig, apply_gap_classifier
 from vocal_to_tab.models import Articulation, NoteEvent
 
@@ -26,6 +41,29 @@ CORE_PERIODICITY_FACTOR = 0.90
 CORE_MIN_PERIODICITY = 0.70
 CORE_TRIM_FRACTION = 0.20
 CORE_CONSISTENCY_SEMITONES = 3.0
+
+# Pass B multi-signal constants (continuous cents / dB, never MIDI steps).
+PASS_B_PRE_WINDOW_SEC = 0.06
+PASS_B_POST_WINDOW_SEC = 0.07
+PASS_B_HOLD_WINDOW_SEC = 0.16
+PASS_B_TRANSITION_MAX_SEC = 0.12
+PASS_B_MAX_STABILITY_CENTS = 70.0
+PASS_B_MIN_STABILITY_CENTS = 55.0
+PASS_B_MIN_SEGMENT_SEC = 0.10
+PASS_B_PITCH_TOLERANCE_CENTS = 10.0
+PASS_B_VIBRATO_FREQ_MIN_HZ = 4.0
+PASS_B_VIBRATO_FREQ_MAX_HZ = 8.5
+PASS_B_VIBRATO_AMP_MIN_CENTS = 10.0
+PASS_B_VIBRATO_AMP_MAX_CENTS = 90.0
+PASS_B_VIBRATO_TREND_SEC = 0.29
+PASS_B_VIBRATO_WINDOW_SEC = 0.45
+PASS_B_VIBRATO_MIN_COVERAGE = 0.75
+PASS_B_VIBRATO_MIN_CYCLES = 2.0
+PASS_B_VIBRATO_REGULARITY = 0.45
+PASS_B_VIBRATO_MAX_DRIFT_CENTS = 60.0
+PASS_B_VIBRATO_NOTE_FRACTION = 0.45
+PASS_B_MELISMA_PLATEAU_SEC = 0.12
+PASS_B_MELISMA_STABILITY_CENTS = 60.0
 
 
 @dataclass(frozen=True, slots=True)
@@ -69,6 +107,20 @@ AUTO_BALLAD_BPM = 100.0
 AUTO_BALLAD_MEDIAN_VOICED_SEC = 0.22
 
 
+@dataclass(frozen=True, slots=True)
+class BoundarySignals:
+    """Multi-signal acoustic evidence for a candidate note boundary."""
+
+    idx: int
+    pitch_change_cents: float
+    pitch_velocity_cents_per_sec: float
+    post_stability_cents: float
+    rms_dip_db: float
+    rms_attack_db: float
+    voicing_confidence: float
+    score: float
+
+
 def _frame_step(times: np.ndarray) -> float:
     diffs = np.diff(times)
     positive = diffs[diffs > 0]
@@ -82,13 +134,22 @@ def _smooth(values: np.ndarray, window: int) -> np.ndarray:
     return np.convolve(values, kernel, mode="same")
 
 
+def _window_frames(sec: float, frame_step: float) -> int:
+    return max(1, int(round(sec / frame_step))) if frame_step > 0 else 1
+
+
+def _cents(f0_hz: np.ndarray) -> np.ndarray:
+    with np.errstate(invalid="ignore", divide="ignore"):
+        return np.where(np.isfinite(f0_hz) & (f0_hz > 0), 1200.0 * np.log2(f0_hz / 440.0), np.nan)
+
+
 def _phrase_spans(times: np.ndarray, rms: np.ndarray, frame_step: float) -> list[tuple[int, int]]:
     positive = rms[np.isfinite(rms) & (rms > 0)]
     if positive.size == 0 or times.size == 0:
         return []
     noise_floor = float(np.percentile(positive, RMS_NOISE_PERCENTILE))
     peak = float(np.max(rms))
-    gate = max(noise_floor * RMS_ACTIVE_FACTOR, peak * RMS_ACTIVE_FLOOR_FRACTION)
+    gate = min(max(noise_floor * RMS_ACTIVE_FACTOR, peak * RMS_ACTIVE_FLOOR_FRACTION), peak * 0.5)
     active = np.isfinite(rms) & (rms >= gate)
 
     spans: list[tuple[int, int]] = []
@@ -103,99 +164,409 @@ def _phrase_spans(times: np.ndarray, rms: np.ndarray, frame_step: float) -> list
         spans.append((start, len(active)))
 
     merged: list[tuple[int, int]] = []
-    gap_frames = int(round(PHRASE_GAP_MIN_SEC / frame_step)) if frame_step > 0 else 0
+    gap_frames = _window_frames(PHRASE_GAP_MIN_SEC, frame_step)
     for lo, hi in spans:
         if merged and lo - merged[-1][1] <= gap_frames:
             merged[-1] = (merged[-1][0], hi)
         else:
             merged.append((lo, hi))
-    min_frames = max(1, int(round(PHRASE_MIN_ACTIVE_SEC / frame_step))) if frame_step > 0 else 1
+    min_frames = _window_frames(PHRASE_MIN_ACTIVE_SEC, frame_step)
     return [(lo, hi) for lo, hi in merged if hi - lo >= min_frames]
 
 
-def _contiguous_midis(f0: np.ndarray, lo: int, hi: int) -> np.ndarray:
-    seg = f0[lo:hi]
-    valid = seg[np.isfinite(seg) & (seg > 0)]
-    if valid.size == 0:
-        return np.array([], dtype=float)
-    return 69.0 + 12.0 * np.log2(valid / 440.0)
-
-
-def _syllable_onsets(
-    times: np.ndarray,
-    f0: np.ndarray,
+def _confident_cents(
+    cents: np.ndarray,
+    voiced: np.ndarray,
     periodicity: np.ndarray,
-    smooth_rms: np.ndarray,
     lo: int,
     hi: int,
+    min_periodicity: float,
+) -> np.ndarray:
+    """Continuous cents of high-confidence voiced frames in ``[lo, hi)``."""
+    sel = voiced[lo:hi] & np.isfinite(cents[lo:hi]) & (periodicity[lo:hi] >= min_periodicity)
+    return cents[lo:hi][sel]
+
+
+def _mad(values: np.ndarray) -> float:
+    if values.size == 0:
+        return float("inf")
+    center = float(np.median(values))
+    return float(np.median(np.abs(values - center)))
+
+
+def _glide_start_idx(
+    cents: np.ndarray,
+    voiced: np.ndarray,
+    lo: int,
+    idx: int,
     frame_step: float,
-    profile: SensitivityProfile,
-) -> list[int]:
-    onsets = [lo]
-    min_frames = max(1, int(round(profile.min_gap_sec / frame_step))) if frame_step > 0 else 1
-    lookback = max(1, int(round(SYLLABLE_LOOKBACK_SEC / frame_step))) if frame_step > 0 else 1
-    pitch_win = max(1, int(round(profile.pitch_window_sec / frame_step))) if frame_step > 0 else 1
-    for idx in range(lo + min_frames, hi):
-        if idx - onsets[-1] < min_frames:
+    max_sec: float = 0.50,
+) -> int:
+    """Find where the pitch movement leading into ``idx`` left its stable plateau."""
+    limit = max(lo, idx - _window_frames(max_sec, frame_step))
+    start = idx
+    for j in range(idx - 1, limit - 1, -1):
+        if not (voiced[j] and voiced[j + 1] and np.isfinite(cents[j]) and np.isfinite(cents[j + 1])):
+            break
+        if abs(cents[j] - cents[j + 1]) < 2.0:
+            break
+        start = j
+    return start
+
+
+def _vibrato_analysis(
+    cents: np.ndarray,
+    voiced: np.ndarray,
+    frame_step: float,
+) -> tuple[np.ndarray, np.ndarray]:
+    """Separate periodic vibrato from melodic movement.
+
+    Returns ``(vibrato_detrended_cents, is_vibrato_frame)``: the mean pitch
+    trend replaces raw cents only on frames that show sustained periodic
+    oscillation around a stable mean, so vibrato never triggers note splits.
+    """
+    n = cents.size
+    vib = np.zeros(n, dtype=bool)
+    valid = voiced & np.isfinite(cents)
+    if n < 5 or int(np.sum(valid)) < 5:
+        return cents.copy(), vib
+
+    idx = np.flatnonzero(valid)
+    filled = np.interp(np.arange(n), idx, cents[idx])
+    trend_win = max(3, _window_frames(PASS_B_VIBRATO_TREND_SEC, frame_step) | 1)
+    trend = _rolling_median(filled, trend_win)
+    residual = cents - trend
+
+    win = max(3, _window_frames(PASS_B_VIBRATO_WINDOW_SEC, frame_step))
+    stride = max(1, win // 6)
+    duration = (win - 1) * frame_step
+    for start in range(0, n - win + 1, stride):
+        sl = slice(start, start + win)
+        mask = valid[sl] & np.isfinite(residual[sl])
+        if float(np.mean(mask)) < PASS_B_VIBRATO_MIN_COVERAGE:
             continue
-        before = max(lo, idx - lookback)
-        local_min = float(np.min(smooth_rms[before:idx]))
-        current = float(smooth_rms[idx])
-        attack = (
-            current >= profile.attack_ratio * local_min
-            and local_min <= profile.dip_ratio * current
-            and current > 0.0
-        )
-        left = max(lo, idx - pitch_win)
-        right = min(hi, idx + pitch_win)
-        left_midis = _contiguous_midis(f0, left, idx)
-        right_midis = _contiguous_midis(f0, idx, right)
-        pitch_jump = False
-        if left_midis.size and right_midis.size:
-            left_per = float(np.median(periodicity[left:idx]))
-            right_per = float(np.median(periodicity[idx:right]))
-            if left_per >= profile.core_min_periodicity and right_per >= profile.core_min_periodicity:
-                pitch_jump = (
-                    abs(float(np.median(right_midis)) - float(np.median(left_midis)))
-                    >= profile.pitch_jump_semitones
-                )
-        if attack or pitch_jump:
-            onsets.append(idx)
-    return onsets
+        r = residual[sl][mask]
+        signs = np.sign(r)
+        crossings = int(np.sum((signs[1:] * signs[:-1]) < 0))
+        freq = crossings / (2.0 * duration)
+        if freq * duration < PASS_B_VIBRATO_MIN_CYCLES:
+            continue
+        if not (PASS_B_VIBRATO_FREQ_MIN_HZ <= freq <= PASS_B_VIBRATO_FREQ_MAX_HZ):
+            continue
+        # Regularity: a periodic oscillation correlates positively after one
+        # cycle and negatively after half a cycle; random wobble does not.
+        r_full = np.nan_to_num(residual[sl], nan=0.0)
+        lag_full = max(1, int(round(1.0 / (freq * frame_step))))
+        lag_half = max(1, int(round(0.5 / (freq * frame_step))))
+        denom = float(np.dot(r_full, r_full))
+        if denom <= 0.0:
+            continue
+        ac_full = float(np.dot(r_full[:-lag_full], r_full[lag_full:])) / denom
+        ac_half = float(np.dot(r_full[:-lag_half], r_full[lag_half:])) / denom
+        if ac_full - ac_half < PASS_B_VIBRATO_REGULARITY:
+            continue
+        amp = 0.5 * (float(np.percentile(r, 90)) - float(np.percentile(r, 10)))
+        if not (PASS_B_VIBRATO_AMP_MIN_CENTS <= amp <= PASS_B_VIBRATO_AMP_MAX_CENTS):
+            continue
+        t = trend[sl][mask]
+        if float(np.percentile(t, 90) - np.percentile(t, 10)) > PASS_B_VIBRATO_MAX_DRIFT_CENTS:
+            continue
+        vib[sl] |= mask
+    detrended = np.where(vib, trend, cents)
+    return detrended, vib
 
 
-def _syllable_core_midi(
-    f0: np.ndarray,
-    periodicity: np.ndarray,
+def _boundary_signals(
+    features: PassAFeatures,
+    cents: np.ndarray,
+    lo: int,
+    hi: int,
+    idx: int,
+    profile: SensitivityProfile,
+    frame_step: float,
+    rms_db: np.ndarray,
+) -> BoundarySignals | None:
+    """Score a candidate boundary using pitch magnitude, velocity, stability,
+    RMS dip/re-attack, and voicing confidence."""
+    voiced = features.voiced_mask
+    per = features.periodicity
+    gate = profile.core_min_periodicity
+    pre_w = _window_frames(profile.pitch_window_sec, frame_step)
+    post_w = _window_frames(PASS_B_POST_WINDOW_SEC, frame_step)
+    hold_w = _window_frames(PASS_B_HOLD_WINDOW_SEC, frame_step)
+
+    # Compare stable pitch plateaus on either side of the entire transition
+    # (including a multi-frame scoop or slide), not just the last pre_w frames.
+    glide_start = _glide_start_idx(cents, voiced, lo, idx, frame_step)
+    pre_end = max(lo + 1, glide_start)
+    pre_vals = _confident_cents(cents, voiced, per, max(lo, pre_end - pre_w), pre_end, gate)
+    post_vals = _confident_cents(cents, voiced, per, idx, min(hi, idx + post_w), gate)
+    if pre_vals.size < 2 or post_vals.size < 2:
+        return None
+    pre_med = float(np.median(pre_vals))
+    post_med = float(np.median(post_vals))
+    pitch_change = abs(post_med - pre_med)
+    pitch_req = profile.pitch_jump_semitones * 100.0 - PASS_B_PITCH_TOLERANCE_CENTS
+
+    # Post-transition stability measured over a longer hold window; a genuine
+    # note change settles near its new pitch rather than continuing to wobble.
+    hold_vals = _confident_cents(cents, voiced, per, idx, min(hi, idx + hold_w), gate)
+    if hold_vals.size >= 2:
+        near = hold_vals[np.abs(hold_vals - post_med) <= PASS_B_MIN_STABILITY_CENTS]
+        post_stability = _mad(near if near.size >= 2 else hold_vals)
+        pre_stability = _mad(pre_vals)
+    else:
+        post_stability, pre_stability = _mad(post_vals), _mad(pre_vals)
+
+    # Transition crispness: distance between the end of the pre pitch plateau
+    # and the start of the post pitch plateau. Slow scoops score lower than
+    # crisp steps, but both can delimit distinct stable pitches.
+    span_hi = min(hi, idx + _window_frames(PASS_B_TRANSITION_MAX_SEC * 2, frame_step))
+    post_plateau = idx
+    for j in range(idx, span_hi):
+        c = cents[j]
+        if voiced[j] and np.isfinite(c) and abs(c - post_med) <= PASS_B_MIN_STABILITY_CENTS:
+            post_plateau = j
+            break
+    transition_sec = max(0.0, (post_plateau - glide_start) * frame_step)
+    crispness = 1.0 / (1.0 + transition_sec / 0.06)
+
+    # RMS dip *before* idx followed by a re-attack at idx; detects repeated
+    # same-pitch syllables that carry no pitch-change evidence. Taking the dip
+    # from before idx avoids firing on a single note's natural decay.
+    lookback = _window_frames(SYLLABLE_LOOKBACK_SEC, frame_step)
+    dip_lo = max(lo, idx - lookback)
+    dip_slice = rms_db[dip_lo:idx]
+    if dip_slice.size == 0:
+        return None
+    local_min_db = float(np.min(dip_slice))
+    pre_peak_db = float(np.max(dip_slice))
+    rms_dip_db = max(0.0, pre_peak_db - local_min_db)
+    rms_attack_db = max(0.0, float(rms_db[idx]) - local_min_db)
+    # Reject momentary amplitude blips that decay immediately after idx.
+    sustain_idx = min(hi - 1, idx + _window_frames(0.04, frame_step))
+    if rms_db[sustain_idx] < float(rms_db[idx]) - 8.0:
+        rms_attack_db = 0.0
+
+    pre_lo = max(lo, pre_end - pre_w)
+    pre_per = per[pre_lo:pre_end][voiced[pre_lo:pre_end]]
+    post_per = per[idx : min(hi, idx + post_w)][voiced[idx : min(hi, idx + post_w)]]
+    voicing_conf = min(
+        float(np.median(pre_per)) if pre_per.size else 0.0,
+        float(np.median(post_per)) if post_per.size else 0.0,
+    )
+
+    dip_req_db = -20.0 * log10(max(profile.dip_ratio, 1e-3))
+    attack_req_db = 20.0 * log10(max(profile.attack_ratio, 1.0))
+    pitch_ok = (
+        pitch_change >= pitch_req
+        and post_stability <= PASS_B_MAX_STABILITY_CENTS * 1.8
+        and voicing_conf >= gate
+    )
+    # Unvoiced consonants often precede a syllable attack, so periodicity and
+    # post-transition pitch stability soften/weight RMS evidence rather than veto it.
+    attack_ok = (
+        rms_dip_db >= dip_req_db
+        and rms_attack_db >= attack_req_db
+    )
+    if not (pitch_ok or attack_ok):
+        return None
+
+    conf_scale = voicing_conf / max(profile.core_min_periodicity, 0.1)
+    velocity = max(
+        abs(float(features.pitch_velocity_cents_per_sec[idx])),
+        pitch_change / max(2.0 * pre_w * frame_step, frame_step),
+    )
+    # Pitch velocity distinguishes crisp note transitions (high cents/s) from
+    # slow scoops/slides; both are valid boundaries but crisp ones score higher.
+    velocity_factor = 0.75 + 0.25 * min(velocity / 2000.0, 1.0)
+    pitch_score = (
+        ((pitch_change - pitch_req) / 100.0 + 0.4 + 0.8 * crispness)
+        * conf_scale
+        * velocity_factor
+        / (1.0 + post_stability / 120.0)
+        if pitch_ok
+        else 0.0
+    )
+    attack_score = (
+        ((rms_attack_db - attack_req_db + rms_dip_db - dip_req_db) / 4.0 + 0.5)
+        * (0.6 + 0.4 * voicing_conf)
+        if attack_ok
+        else 0.0
+    )
+    score = max(pitch_score, attack_score) + 0.25 * min(pitch_score, attack_score)
+    return BoundarySignals(
+        idx=idx,
+        pitch_change_cents=pitch_change,
+        pitch_velocity_cents_per_sec=velocity,
+        post_stability_cents=post_stability,
+        rms_dip_db=rms_dip_db,
+        rms_attack_db=rms_attack_db,
+        voicing_confidence=voicing_conf,
+        score=score,
+    )
+
+
+def _snap_attack_onset(
+    rms_onset_strength: np.ndarray,
+    rms_db: np.ndarray,
+    lo: int,
+    idx: int,
+    dip_db: float,
+) -> int:
+    """Place an attack boundary at the start of its rising edge, not its peak."""
+    if dip_db <= 0.0 or idx <= lo:
+        return idx
+    back = idx
+    for _ in range(6):
+        if back <= lo or rms_onset_strength[back - 1] <= 0.5:
+            break
+        back -= 1
+    return back
+
+
+def _snap_pitch_onset(
+    features: PassAFeatures,
+    cents: np.ndarray,
+    lo: int,
+    idx: int,
+    profile: SensitivityProfile,
+    frame_step: float,
+) -> int:
+    """Align a pitch-only boundary with the start of the pitch transition."""
+    return _glide_start_idx(cents, features.voiced_mask, lo, idx, frame_step)
+
+
+def _detect_boundaries(
+    features: PassAFeatures,
+    cents: np.ndarray,
+    lo: int,
+    hi: int,
+    profile: SensitivityProfile,
+    frame_step: float,
+    rms_db: np.ndarray,
+    attack_ramp: np.ndarray,
+) -> list[int]:
+    """Non-maximum suppression over Pass B boundary evidence in one phrase."""
+    candidates: list[BoundarySignals] = []
+    for idx in range(lo + 2, hi - 1):
+        signal = _boundary_signals(features, cents, lo, hi, idx, profile, frame_step, rms_db)
+        if signal is not None:
+            candidates.append(signal)
+    # Local peak suppression picks the best frame in a 5-frame neighbourhood,
+    # then chronological hysteresis enforces a refractory period without
+    # letting a distant high-scoring candidate erase a real nearby onset.
+    local_radius = 2
+    peaks = [
+        s
+        for s in candidates
+        if s.score >= max(other.score for other in candidates if abs(other.idx - s.idx) <= local_radius)
+    ]
+    min_sep = max(
+        _window_frames(profile.min_gap_sec, frame_step),
+        _window_frames(PASS_B_MIN_SEGMENT_SEC, frame_step),
+    )
+    accepted: list[int] = [lo]
+    last = lo
+    for signal in peaks:
+        idx = _snap_attack_onset(attack_ramp, rms_db, lo, signal.idx, signal.rms_dip_db)
+        if signal.rms_attack_db < 4.0 and signal.pitch_change_cents > 0.0:
+            idx = _snap_pitch_onset(features, cents, lo, idx, profile, frame_step)
+        if idx - last >= min_sep and hi - idx >= min_sep // 2:
+            accepted.append(idx)
+            last = idx
+    return accepted
+
+
+def _split_melisma(
+    features: PassAFeatures,
+    cents: np.ndarray,
+    lo: int,
+    hi: int,
+    profile: SensitivityProfile,
+    frame_step: float,
+    rms_db: np.ndarray,
+) -> list[int]:
+    """Split distinct stable pitches inside one continuous voiced vowel (melisma).
+
+    Unlike syllable onsets, melisma pitch changes need no RMS dip/re-attack,
+    but the vowel must stay continuously voiced and energetic throughout.
+    """
+    voiced = features.voiced_mask
+    per = features.periodicity
+    gate = max(profile.core_min_periodicity - 0.05, 0.55)
+    min_plateau = _window_frames(PASS_B_MELISMA_PLATEAU_SEC, frame_step)
+    if hi - lo < 2 * min_plateau:
+        return []
+    # A true melisma has no sustained RMS dip or unvoiced breath between pitches.
+    span_rms = rms_db[lo:hi]
+    if span_rms.size and float(np.max(span_rms) - np.percentile(span_rms, 10)) > 6.0:
+        return []
+    if float(np.mean(voiced[lo:hi])) < 0.75:
+        return []
+
+    # Cluster contiguous frames into locally stable pitch plateaus.
+    plateaus: list[tuple[int, int, float]] = []
+    start: int | None = None
+    center = 0.0
+    for idx in range(lo, hi):
+        c = cents[idx]
+        ok = bool(voiced[idx] and np.isfinite(c) and per[idx] >= gate)
+        if ok and (start is None or abs(c - center) <= PASS_B_MELISMA_STABILITY_CENTS):
+            if start is None:
+                start, center = idx, float(c)
+            else:
+                vals = cents[start : idx + 1][voiced[start : idx + 1]]
+                center = float(np.median(vals)) if vals.size else center
+        else:
+            if start is not None and idx - start >= min_plateau:
+                vals = cents[start:idx][voiced[start:idx]]
+                if vals.size >= min_plateau:
+                    plateaus.append((start, idx, float(np.median(vals))))
+            start, center = (idx, float(c)) if ok else (None, 0.0)
+    if start is not None and hi - start >= min_plateau:
+        vals = cents[start:hi][voiced[start:hi]]
+        if vals.size >= min_plateau:
+            plateaus.append((start, hi, float(np.median(vals))))
+
+    splits: list[int] = []
+    req = profile.pitch_jump_semitones * 100.0 - PASS_B_PITCH_TOLERANCE_CENTS
+    for (_, prev_end, prev_med), (p_lo, _, next_med) in zip(plateaus, plateaus[1:]):
+        if (
+            abs(next_med - prev_med) >= req
+            and p_lo - lo >= min_plateau
+            and p_lo - prev_end <= _window_frames(0.10, frame_step)
+        ):
+            splits.append(p_lo)
+    return splits
+
+
+def _stable_note_pitch(
+    features: PassAFeatures,
+    cents: np.ndarray,
     lo: int,
     hi: int,
     profile: SensitivityProfile,
 ) -> tuple[int, float]:
-    seg_f0 = f0[lo:hi]
-    seg_per = periodicity[lo:hi]
-    valid = np.isfinite(seg_f0) & (seg_f0 > 0) & np.isfinite(seg_per)
-    if not np.any(valid):
+    """Measure a note's stable continuous pitch center, then round to MIDI once."""
+    vals = _confident_cents(cents, features.voiced_mask, features.periodicity,
+                            lo, hi, max(profile.core_min_periodicity - 0.10, 0.50))
+    if vals.size < 2:
+        vals = cents[lo:hi][voiced_fallback(features, lo, hi)]
+    if vals.size == 0:
         return 60, 0.0
-    per_max = float(np.max(seg_per[valid]))
-    per_gate = max(profile.core_min_periodicity, CORE_PERIODICITY_FACTOR * per_max)
-    core = valid & (seg_per >= per_gate)
-    length = hi - lo
-    trim = int(round(length * CORE_TRIM_FRACTION))
-    if length - 2 * trim >= 3:
-        center = np.zeros(length, dtype=bool)
-        center[trim : length - trim] = True
-        core &= center
-    if not np.any(core):
-        core = valid
-    midis = 69.0 + 12.0 * np.log2(seg_f0[core] / 440.0)
-    center = float(np.median(midis))
-    consistent = np.abs(midis - center) <= CORE_CONSISTENCY_SEMITONES
-    if np.any(consistent):
-        midis = midis[consistent]
-        core_per = seg_per[core][consistent]
-    else:
-        core_per = seg_per[core]
-    return int(round(float(np.median(midis)))), float(np.median(core_per))
+    center = float(np.median(vals))
+    consistent = vals[np.abs(vals - center) <= CORE_CONSISTENCY_SEMITONES * 100.0]
+    if consistent.size:
+        vals = consistent
+    per_vals = features.periodicity[lo:hi][features.voiced_mask[lo:hi]]
+    confidence = float(np.median(per_vals)) if per_vals.size else 0.0
+    return int(round(69.0 + float(np.median(vals)) / 100.0)), confidence
+
+
+def voiced_fallback(features: PassAFeatures, lo: int, hi: int) -> np.ndarray:
+    seg = features.raw_f0_hz[lo:hi]
+    return np.isfinite(seg) & (seg > 0)
 
 
 def _note_end_idx(
@@ -217,11 +588,9 @@ def _note_end_idx(
         return end_idx
     last_high = int(np.max(np.flatnonzero(seg >= floor)))
     candidate = last_high + 1
-    # Only split on a sustained dip, not a momentary decay within a legato note.
-    min_dip_frames = max(1, int(round(SYLLABLE_MIN_DIP_SEC / frame_step))) if frame_step > 0 else 1
+    min_dip_frames = _window_frames(SYLLABLE_MIN_DIP_SEC, frame_step)
     if end_idx - candidate < min_dip_frames:
         return end_idx
-    # Guarantee the note keeps at least half of its span.
     return max(start_idx + 1, start_idx + seg.size // 2, candidate)
 
 
@@ -246,17 +615,16 @@ def analyze_acoustic_stats(
     positive = r[np.isfinite(r) & (r > 0)]
     if positive.size == 0:
         return AcousticStats(0.0, 0.0, 0.0, bpm)
-    gate = max(float(np.percentile(positive, RMS_NOISE_PERCENTILE)) * RMS_ACTIVE_FACTOR,
-               float(np.max(r)) * RMS_ACTIVE_FLOOR_FRACTION)
+    gate = min(max(float(np.percentile(positive, RMS_NOISE_PERCENTILE)) * RMS_ACTIVE_FACTOR,
+                   float(np.max(r)) * RMS_ACTIVE_FLOOR_FRACTION),
+               float(np.max(r)) * 0.5)
     active = np.isfinite(r) & (r >= gate)
     voiced = active & np.isfinite(f) & (f > 0) & (p >= AUTO_VOICED_PERIODICITY)
-    duration = max(float(t[-1] - t[0]), frame_step)
-    active_sec = float(np.sum(active)) * frame_step
 
-    smooth_frames = max(1, int(round(SYLLABLE_RMS_SMOOTH_SEC / frame_step))) if frame_step > 0 else 1
+    smooth_frames = _window_frames(SYLLABLE_RMS_SMOOTH_SEC, frame_step)
     smooth = _smooth(r, smooth_frames)
-    lookback = max(1, int(round(SYLLABLE_LOOKBACK_SEC / frame_step))) if frame_step > 0 else 1
-    min_frames = max(1, int(round(SYLLABLE_MIN_GAP_SEC / frame_step))) if frame_step > 0 else 1
+    lookback = _window_frames(SYLLABLE_LOOKBACK_SEC, frame_step)
+    min_frames = _window_frames(SYLLABLE_MIN_GAP_SEC, frame_step)
     onsets = 0
     last = -min_frames
     for idx in range(min_frames, n):
@@ -281,7 +649,7 @@ def analyze_acoustic_stats(
         spans.append((n - start) * frame_step)
     median_voiced = float(np.median(spans)) if spans else 0.0
     return AcousticStats(
-        rms_onset_rate_per_sec=onsets / max(active_sec, 0.1),
+        rms_onset_rate_per_sec=onsets / max(float(np.sum(active)) * frame_step, 0.1),
         voiced_frame_ratio=float(np.mean(voiced)),
         median_voiced_segment_sec=median_voiced,
         bpm=bpm,
@@ -317,42 +685,79 @@ def segment_syllables(
     gap_config: GapClassifierConfig = GapClassifierConfig(),
     return_gap_counts: bool = False,
 ) -> list[NoteEvent] | tuple[list[NoteEvent], Counter[GapClass]]:
-    """Segment monophonic notes with continuous times; quantize only at export.
+    """Segment monophonic notes with continuous times via Pass A + Pass B.
 
-    `bpm` and `first_beat` are accepted for CLI compatibility but are unused inside
-    the core pipeline. Pass `return_gap_counts=True` to also get the gap-class counts.
+    Pass A builds continuous acoustic features from the raw arrays; Pass B scores
+    multi-signal boundaries, separates periodic vibrato, and splits melismas.
+    `bpm` and `first_beat` are accepted for CLI compatibility but unused inside
+    the core pipeline. Pass `return_gap_counts=True` to also get gap-class counts.
     """
-    times = np.asarray(times, dtype=float)
-    f0 = np.asarray(f0_hz, dtype=float)
-    per = np.asarray(periodicity, dtype=float)
-    n = min(len(times), len(f0), len(per))
-    if rms is None or n == 0:
+    if rms is None:
         return ([], Counter()) if return_gap_counts else []
-    times, f0, per, rms = times[:n], f0[:n], per[:n], np.asarray(rms[:n], dtype=float)
-    if not np.any(np.isfinite(rms) & (rms > 0)):
+    features = pass_a_from_arrays(times, f0_hz, periodicity, rms)
+    if features.times.size == 0 or not np.any(features.rms > 0):
         return ([], Counter()) if return_gap_counts else []
     selected = profile if isinstance(profile, SensitivityProfile) else PROFILES[profile]
-    frame_step = _frame_step(times)
-    smooth_frames = max(1, int(round(SYLLABLE_RMS_SMOOTH_SEC / frame_step))) if frame_step > 0 else 1
-    smooth_rms = _smooth(np.nan_to_num(rms, nan=0.0), smooth_frames)
+    frame_step = _frame_step(features.times)
+    smooth_frames = _window_frames(SYLLABLE_RMS_SMOOTH_SEC, frame_step)
+    smooth_rms = _smooth(features.rms, smooth_frames)
+    rms_db = 20.0 * np.log10(np.maximum(smooth_rms, RMS_EPS))
+    attack_ramp = np.maximum(0.0, np.diff(rms_db, prepend=rms_db[0]))
+
+    cents = _cents(features.raw_f0_hz)
+    melodic_cents, is_vibrato = _vibrato_analysis(cents, features.voiced_mask, frame_step)
 
     notes: list[NoteEvent] = []
-    for lo, hi in _phrase_spans(times, rms, frame_step):
-        onsets = _syllable_onsets(times, f0, per, smooth_rms, lo, hi, frame_step, selected)
-        for pos, start_idx in enumerate(onsets):
-            end_idx = onsets[pos + 1] if pos + 1 < len(onsets) else hi
-            midi, confidence = _syllable_core_midi(f0, per, start_idx, end_idx, selected)
-            start_sec = float(times[start_idx])
-            end_sec = float(times[min(_note_end_idx(smooth_rms, start_idx, end_idx, frame_step), n - 1)])
-            duration = max(0.0, end_sec - start_sec)
-            notes.append(
-                NoteEvent(
-                    midi=midi,
-                    start_sec=start_sec,
-                    duration_sec=duration,
-                    confidence=confidence,
-                    articulation=Articulation.NONE,
+    for lo, hi in _phrase_spans(features.times, features.rms, frame_step):
+        # Pass A voicing gate rejects percussive / instrumental energy that has
+        # no confident periodic fundamental.
+        if float(np.mean(features.voiced_mask[lo:hi])) < 0.30:
+            continue
+        boundaries = _detect_boundaries(features, melodic_cents, lo, hi, selected, frame_step, rms_db, attack_ramp)
+        for pos, start_idx in enumerate(boundaries):
+            end_idx = boundaries[pos + 1] if pos + 1 < len(boundaries) else hi
+            sub_splits = _split_melisma(features, melodic_cents, start_idx, end_idx, selected, frame_step, rms_db)
+            span_edges = [start_idx, *sub_splits, end_idx]
+            for s_idx, e_idx in zip(span_edges, span_edges[1:]):
+                midi, confidence = _stable_note_pitch(features, melodic_cents, s_idx, e_idx, selected)
+                start_sec = float(features.times[s_idx])
+                end_sec = float(features.times[min(_note_end_idx(smooth_rms, s_idx, e_idx, frame_step), len(features.times) - 1)])
+                vibrato = float(np.mean(is_vibrato[s_idx:e_idx])) >= PASS_B_VIBRATO_NOTE_FRACTION
+                if notes and notes[-1].midi == midi:
+                    prev = notes[-1]
+                    if start_sec - (prev.start_sec + prev.duration_sec) <= 0.05:
+                        new_dur = end_sec - prev.start_sec
+                        notes[-1] = NoteEvent(
+                            midi=prev.midi,
+                            start_sec=prev.start_sec,
+                            duration_sec=new_dur,
+                            confidence=max(prev.confidence, confidence),
+                            articulation=prev.articulation or (Articulation.VIBRATO if vibrato else None),
+                        )
+                        continue
+                notes.append(
+                    NoteEvent(
+                        midi=midi,
+                        start_sec=start_sec,
+                        duration_sec=max(0.0, end_sec - start_sec),
+                        confidence=confidence,
+                        articulation=Articulation.VIBRATO if vibrato else Articulation.NONE,
+                    )
                 )
-            )
-    notes, counts = apply_gap_classifier(notes, times, rms, per, gap_config)
+    notes, counts = apply_gap_classifier(notes, features.times, features.rms, features.periodicity, gap_config)
     return (notes, counts) if return_gap_counts else notes
+
+
+__all__ = [
+    "AcousticFrameData",
+    "AcousticStats",
+    "BoundarySignals",
+    "PassAFeatures",
+    "PROFILES",
+    "SensitivityProfile",
+    "analyze_acoustic_stats",
+    "compute_pass_a_features",
+    "pass_a_from_arrays",
+    "segment_syllables",
+    "select_profile",
+]
