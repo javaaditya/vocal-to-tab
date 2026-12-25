@@ -4,7 +4,8 @@ from pathlib import Path
 
 import pytest
 
-from vocal_to_tab.export.alphatex_export import export_alphatex
+from vocal_to_tab.core.key import NOTE_NAMES
+from vocal_to_tab.export.alphatex_export import _alphatex_key_signature, export_alphatex
 from vocal_to_tab.models import Articulation, NoteEvent, SongScore, TabNote
 
 
@@ -158,3 +159,48 @@ def test_export_alphatex_normalizes_sharp_keys_to_flat_for_alphatex_190(
     assert "\\tuning E4 B3 G3 D3 A2 E2" in text
     assert "\\instrument 66" in text
     assert text.index("\\tuning E4 B3 G3 D3 A2 E2") < text.index("\\instrument 66")
+
+
+@pytest.mark.parametrize("detected_key", ["Dbm", "dbm", "Db minor", "C#m", "c#m", "C# minor"])
+def test_export_alphatex_maps_db_minor_to_alphatex_190_c_sharp_minor(
+    tmp_path: Path, detected_key: str
+) -> None:
+    score = SongScore(title="C# Minor", detected_key=detected_key, suggested_transpose=0, tab_notes=[])
+
+    text = export_alphatex(score, tmp_path / "c_sharp_minor.tex", bpm=120.0).read_text(encoding="utf-8")
+
+    assert "\\ks C#m" in text
+    assert "\\ks Dbm" not in text
+
+
+@pytest.mark.parametrize(("detected_key", "expected_ks"), [("F# minor", "\\ks F#m"), ("Gbm", "\\ks F#m")])
+def test_export_alphatex_maps_gb_minor_to_alphatex_190_f_sharp_minor(
+    tmp_path: Path, detected_key: str, expected_ks: str
+) -> None:
+    score = SongScore(title="F# Minor", detected_key=detected_key, suggested_transpose=0, tab_notes=[])
+
+    text = export_alphatex(score, tmp_path / "f_sharp_minor.tex", bpm=120.0).read_text(encoding="utf-8")
+
+    assert expected_ks in text
+    assert "\\ks Gbm" not in text
+
+
+# AlphaTab v1.9.0 AlphaTex1EnumMappings.keySignature / keySignatureType supported
+# tonics, in the shorthand <tonic>[m] form used by our exports. Minor tonics with
+# 5-7 flats (Cbm, Gbm, Dbm) and G# major are not supported by AlphaTab 1.9.0.
+ALPHATAB_190_KS_TOKENS = frozenset(
+    {
+        "cb", "gb", "db", "ab", "eb", "bb", "f", "c", "g", "d", "a", "e", "b", "f#", "c#",
+        "abm", "ebm", "bbm", "fm", "cm", "gm", "dm", "am", "em", "bm",
+        "f#m", "c#m", "g#m", "d#m", "a#m",
+    }
+)
+
+
+@pytest.mark.parametrize("mode", ["major", "minor"])
+def test_alphatex_key_signature_all_24_keys_valid_in_alphatex_190(mode: str) -> None:
+    for tonic in NOTE_NAMES:
+        key_sig = _alphatex_key_signature(f"{tonic} {mode}")
+        assert key_sig is not None
+        assert key_sig.lower() in ALPHATAB_190_KS_TOKENS, f"\\ks {key_sig} is invalid in AlphaTab 1.9.0"
+        assert key_sig not in {"Dbm", "Gbm"}

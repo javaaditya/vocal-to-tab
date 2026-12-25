@@ -32,8 +32,11 @@ LEGATO_BEAT_GAP_TOL = 1e-6
 LEGATO_MAX_FRET_DELTA = 3
 MAX_CONNECTED_GAP_BEATS = 0.25
 GUITAR_TUNING_DIRECTIVE = "\\tuning E4 B3 G3 D3 A2 E2"
-# AlphaTab 1.9.0 key signatures expect flat spellings for sharp tonics (e.g. Ab not G#).
-ALPHATEX_FLAT_TONICS = ("C", "Db", "D", "Eb", "E", "F", "Gb", "G", "Ab", "A", "Bb", "B")
+# AlphaTab 1.9.0 parses \ks with a single argument that must appear in BOTH
+# AlphaTex1EnumMappings.keySignature and keySignatureType. Minor keys with 5-7 flats
+# (e.g. Dbm, Gbm) and G# major are absent, so each tonic/mode needs its own spelling.
+ALPHATEX_MAJOR_KEYS = ("C", "Db", "D", "Eb", "E", "F", "Gb", "G", "Ab", "A", "Bb", "B")
+ALPHATEX_MINOR_KEYS = ("Cm", "C#m", "Dm", "Ebm", "Em", "Fm", "F#m", "Gm", "Abm", "Am", "Bbm", "Bm")
 SHARP_TO_PITCH_CLASS = {"C": 0, "C#": 1, "D": 2, "D#": 3, "E": 4, "F": 5,
                         "F#": 6, "G": 7, "G#": 8, "A": 9, "A#": 10, "B": 11}
 DEFAULT_PLAYBACK_INSTRUMENT = "Tenor Sax"
@@ -74,8 +77,8 @@ def _alphatex_key_signature(key_name: str) -> str | None:
     except ValueError:
         return None
     tonic, mode = canonical.split()
-    flat_tonic = ALPHATEX_FLAT_TONICS[SHARP_TO_PITCH_CLASS[tonic]]
-    return f"{flat_tonic}m" if mode == "minor" else flat_tonic
+    table = ALPHATEX_MINOR_KEYS if mode == "minor" else ALPHATEX_MAJOR_KEYS
+    return table[SHARP_TO_PITCH_CLASS[tonic]]
 
 
 def _can_use_legato(tab_note: TabNote, prev_tab_note: TabNote | None, prev_end_beat: float, start_beat: float) -> bool:
@@ -206,3 +209,8 @@ def export_alphatex(
     lines.extend(_bars(_beat_tokens(score, bpm)))
     path.write_text("\n".join(lines) + "\n", encoding="utf-8")
     return path
+
+
+# All spellings in ALPHATEX_MAJOR_KEYS / ALPHATEX_MINOR_KEYS are accepted by
+# AlphaTab 1.9.0 as a single \ks argument (keySignature ∩ keySignatureType).
+

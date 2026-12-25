@@ -5,9 +5,11 @@ from dataclasses import dataclass
 from pathlib import Path
 import re
 
-from vocal_to_tab.audio.pitch import estimate_tempo, extract_pitch
+from vocal_to_tab.audio.pitch import estimate_tempo, extract_pitch, load_cached_features
+from vocal_to_tab.audio.tempo_lookup import lookup_bpm
 from vocal_to_tab.core.key import detect_key
 from vocal_to_tab.core.optimizer import optimize_fretboard
+from vocal_to_tab.core.segmenter import analyze_acoustic_stats, segment_syllables, select_profile
 from vocal_to_tab.core.smooth import frames_to_notes
 from vocal_to_tab.export.alphatex_export import export_alphatex
 from vocal_to_tab.models import Articulation, SongScore
@@ -34,6 +36,7 @@ class BenchmarkMetrics:
     pct_str_2_4: float
     pct_str_5_6: float
     illegal_standalone_arts: int
+    bpm_source: str = "librosa"
 
 
 def collect_audio_files(paths: list[str], input_dir: Path = BENCHMARK_INPUT_DIR) -> list[Path]:
@@ -81,17 +84,49 @@ def run_benchmark_file(
     audio_path: Path,
     out_dir: Path = BENCHMARK_OUTPUT_DIR,
     style: str = "warm",
+    *,
+    segmenter: str = "syllable",
+    profile: str = "auto",
+    bpm: float | None = None,
+    instrument: str = "66",
+    cache_dir: Path = Path(".cache"),
 ) -> BenchmarkMetrics:
-    times, f0_hz, voiced_probs, features = extract_pitch(str(audio_path), backend="torchcrepe", return_features=True)
-    notes = frames_to_notes(
-        times,
-        f0_hz,
-        voiced_probs,
-        auto_key_snap=True,
-        rms=features.get("rms"),
-        periodicity=features.get("periodicity"),
-    )
-    bpm = estimate_tempo(str(audio_path))
+    cache_path = cache_dir / f"{audio_path.stem.replace(' ', '_')}_20s.npz"
+    if cache_path.is_file():
+        times, f0_hz, voiced_probs, features = load_cached_features(cache_path)
+    else:
+        times, f0_hz, voiced_probs, features = extract_pitch(
+            str(audio_path), backend="torchcrepe", return_features=True
+        )
+    if bpm is not None and bpm > 0:
+        resolved_bpm, bpm_source = bpm, "user"
+    else:
+        looked_up = lookup_bpm(audio_path.stem)
+        resolved_bpm, bpm_source = (
+            (looked_up, "lookup") if looked_up is not None else (estimate_tempo(str(audio_path)), "librosa")
+        )
+    if segmenter == "syllable":
+        stats = analyze_acoustic_stats(
+            times, f0_hz, voiced_probs, features["rms"], bpm=resolved_bpm
+        ) if features.get("rms") is not None else None
+        chosen_profile = select_profile(stats, "pop" if profile == "auto" and stats is None else profile)
+        notes = segment_syllables(
+            times,
+            f0_hz,
+            voiced_probs,
+            features.get("rms"),
+            bpm=resolved_bpm,
+            profile=chosen_profile,
+        )
+    else:
+        notes = frames_to_notes(
+            times,
+            f0_hz,
+            voiced_probs,
+            auto_key_snap=True,
+            rms=features.get("rms"),
+            periodicity=features.get("periodicity"),
+        )
     detected_key = detect_key(notes)
     tab_notes, suggested_transpose = optimize_fretboard(notes, tone_profile=style)
     score = SongScore(
@@ -101,7 +136,7 @@ def run_benchmark_file(
         tab_notes=tab_notes,
     )
     out_dir.mkdir(parents=True, exist_ok=True)
-    tex_path = export_alphatex(score, out_dir / f"{audio_path.stem}.tex", bpm=bpm)
+    tex_path = export_alphatex(score, out_dir / f"{audio_path.stem}.tex", bpm=resolved_bpm, instrument=instrument)
 
     total = len(tab_notes)
     duration_sec = float(times[-1]) if len(times) > 0 else 0.0
@@ -127,7 +162,7 @@ def run_benchmark_file(
     return BenchmarkMetrics(
         file_name=audio_path.name,
         detected_key=detected_key,
-        bpm=bpm,
+        bpm=resolved_bpm,
         total_notes=total,
         notes_per_sec=notes_per_sec,
         pct_vib=pct(vib_count),
@@ -136,17 +171,18 @@ def run_benchmark_file(
         pct_str_2_4=pct(str_2_4_count),
         pct_str_5_6=pct(str_5_6_count),
         illegal_standalone_arts=illegal_count,
+        bpm_source=bpm_source,
     )
 
 
 def format_markdown_report(metrics_list: list[BenchmarkMetrics]) -> str:
     lines = [
-        "| File | Key | BPM | Notes | Notes/s | % vib | % h/p | % slide | % str 2-4 | % str 5-6 | Illegal |",
+        "| File | Key | BPM (source) | Notes | Notes/s | % vib | % h/p | % slide | % str 2-4 | % str 5-6 | Illegal |",
         "| --- | --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |",
     ]
     for m in metrics_list:
         lines.append(
-            f"| {m.file_name} | {m.detected_key} | {m.bpm:.1f} | {m.total_notes} | "
+            f"| {m.file_name} | {m.detected_key} | {m.bpm:.1f} ({m.bpm_source}) | {m.total_notes} | "
             f"{m.notes_per_sec:.2f} | {m.pct_vib:.1f}% | {m.pct_hp:.1f}% | {m.pct_slide:.1f}% | "
             f"{m.pct_str_2_4:.1f}% | {m.pct_str_5_6:.1f}% | {m.illegal_standalone_arts} |"
         )
@@ -158,6 +194,11 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("paths", nargs="*", help="Explicit audio paths (defaults to scanning input/benchmarks/).")
     parser.add_argument("--style", choices=("warm", "bright"), default="warm")
     parser.add_argument("--out-dir", type=Path, default=BENCHMARK_OUTPUT_DIR)
+    parser.add_argument("--segmenter", choices=("syllable", "legacy"), default="syllable")
+    parser.add_argument("--profile", choices=("auto", "ballad", "pop", "dense"), default="auto")
+    parser.add_argument("--bpm", type=float, default=None, help="Exact BPM (overrides lookup / librosa)")
+    parser.add_argument("--instrument", type=str, default="66")
+    parser.add_argument("--cache-dir", type=Path, default=Path(".cache"))
     args = parser.parse_args(argv)
 
     audio_files = collect_audio_files(args.paths)
@@ -175,7 +216,19 @@ def main(argv: list[str] | None = None) -> int:
             print(f"Missing audio file: {path}")
         return 1
 
-    metrics_list = [run_benchmark_file(path, out_dir=args.out_dir, style=args.style) for path in audio_files]
+    metrics_list = [
+        run_benchmark_file(
+            path,
+            out_dir=args.out_dir,
+            style=args.style,
+            segmenter=args.segmenter,
+            profile=args.profile,
+            bpm=args.bpm,
+            instrument=args.instrument,
+            cache_dir=args.cache_dir,
+        )
+        for path in audio_files
+    ]
     report = format_markdown_report(metrics_list)
     args.out_dir.mkdir(parents=True, exist_ok=True)
     report_path = args.out_dir / "report.md"
