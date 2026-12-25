@@ -116,3 +116,45 @@ def test_export_alphatex_strips_legato_after_rest_on_sustained_notes(tmp_path: P
         )
         assert f":1 16.4{expected_suffix} |" in text
         assert f":4 r :2 14.4{expected_suffix} :4 r |" in text
+
+
+def test_export_alphatex_emits_tuning_with_non_guitar_instrument(tmp_path: Path) -> None:
+    score = SongScore(
+        title="Sax",
+        detected_key="C major",
+        suggested_transpose=0,
+        tab_notes=[_tab(64, 0.0, 0.5, string_idx=3, fret=9)],
+    )
+
+    text = export_alphatex(score, tmp_path / "sax.tex", bpm=120.0, instrument="Tenor Sax").read_text(
+        encoding="utf-8"
+    )
+
+    assert "\\tuning E4 B3 G3 D3 A2 E2" in text
+    assert "\\instrument 66" in text
+    assert text.index("\\tuning E4 B3 G3 D3 A2 E2") < text.index("\\instrument 66")
+
+
+@pytest.mark.parametrize(
+    ("detected_key", "expected_ks"),
+    [
+        ("G# major", "\\ks Ab"),
+        ("G# minor", "\\ks Abm"),
+        ("G#m", "\\ks Abm"),
+        ("g#m", "\\ks Abm"),
+        ("Ab major", "\\ks Ab"),
+        ("A# minor", "\\ks Bbm"),
+    ],
+)
+def test_export_alphatex_normalizes_sharp_keys_to_flat_for_alphatex_190(
+    tmp_path: Path, detected_key: str, expected_ks: str
+) -> None:
+    score = SongScore(title="Sharp Key", detected_key=detected_key, suggested_transpose=0, tab_notes=[])
+
+    text = export_alphatex(score, tmp_path / "key.tex", bpm=120.0, instrument=66).read_text(encoding="utf-8")
+
+    assert expected_ks in text
+    assert "\\ks G#" not in text
+    assert "\\tuning E4 B3 G3 D3 A2 E2" in text
+    assert "\\instrument 66" in text
+    assert text.index("\\tuning E4 B3 G3 D3 A2 E2") < text.index("\\instrument 66")

@@ -1,0 +1,26 @@
+# bpm=94
+start_beat,duration_beats,midi,articulation
+4.25,0.25,44,normal
+4.5,0.5,49,normal
+5,0.5,53,normal
+5.5,2.25,56,normal
+9.25,0.25,56,normal
+9.5,0.25,58,normal
+9.75,1,60,normal
+10.75,0.5,56,normal
+11.25,2.75,60,normal
+16,0.25,56,normal
+16.25,1.5,60,normal
+17.75,0.75,60,normal
+18.5,0.25,56,normal
+18.75,2.25,56,normal
+22,0.25,56,normal
+22.25,0.5,56,normal
+22.75,0.75,58,normal
+23.5,2,58,normal
+28,0.25,58,normal
+28.25,0.25,58,normal
+28.5,0.25,60,normal
+28.75,0.75,56,normal
+29.5,1.25,60,normal
+30.75,0.5,56,normal

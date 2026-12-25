@@ -29,6 +29,21 @@ LEGATO_ARTICULATIONS = frozenset(
 )
 LEGATO_SUFFIXES = ("{h}", "{p}", "{s}")
 LEGATO_BEAT_GAP_TOL = 1e-6
+LEGATO_MAX_FRET_DELTA = 3
+MAX_CONNECTED_GAP_BEATS = 0.25
+GUITAR_TUNING_DIRECTIVE = "\\tuning E4 B3 G3 D3 A2 E2"
+# AlphaTab 1.9.0 key signatures expect flat spellings for sharp tonics (e.g. Ab not G#).
+ALPHATEX_FLAT_TONICS = ("C", "Db", "D", "Eb", "E", "F", "Gb", "G", "Ab", "A", "Bb", "B")
+SHARP_TO_PITCH_CLASS = {"C": 0, "C#": 1, "D": 2, "D#": 3, "E": 4, "F": 5,
+                        "F#": 6, "G": 7, "G#": 8, "A": 9, "A#": 10, "B": 11}
+DEFAULT_PLAYBACK_INSTRUMENT = "Tenor Sax"
+GM_PROGRAM_BY_INSTRUMENT = {
+    "guitar": 27,
+    "electric guitar clean": 27,
+    "tenor sax": 66,
+    "voice oohs": 53,
+    "synth voice": 54,
+}
 
 
 def _escape_title(title: str) -> str:
@@ -59,9 +74,8 @@ def _alphatex_key_signature(key_name: str) -> str | None:
     except ValueError:
         return None
     tonic, mode = canonical.split()
-    if mode == "minor":
-        return f"{tonic}m"
-    return tonic
+    flat_tonic = ALPHATEX_FLAT_TONICS[SHARP_TO_PITCH_CLASS[tonic]]
+    return f"{flat_tonic}m" if mode == "minor" else flat_tonic
 
 
 def _can_use_legato(tab_note: TabNote, prev_tab_note: TabNote | None, prev_end_beat: float, start_beat: float) -> bool:
@@ -72,7 +86,9 @@ def _can_use_legato(tab_note: TabNote, prev_tab_note: TabNote | None, prev_end_b
         return False
     if start_beat - prev_end_beat > LEGATO_BEAT_GAP_TOL:
         return False
-    return tab_note.string_idx == prev_tab_note.string_idx
+    if tab_note.string_idx != prev_tab_note.string_idx:
+        return False
+    return abs(tab_note.fret - prev_tab_note.fret) <= LEGATO_MAX_FRET_DELTA
 
 
 def _note_token(tab_note: TabNote, code: int, prev_tab_note: TabNote | None, prev_end_beat: float, start_beat: float) -> str:
@@ -84,8 +100,33 @@ def _note_token(tab_note: TabNote, code: int, prev_tab_note: TabNote | None, pre
     return f":{code} {tab_note.fret}.{string_number}{suffix}"
 
 
+def _instrument_directive(instrument: str | int | None) -> str | None:
+    if instrument is None:
+        return None
+    if isinstance(instrument, int):
+        if 0 <= instrument <= 127:
+            return f"\\instrument {instrument}"
+        return None
+    key = instrument.strip().lower()
+    if key.isdigit():
+        return _instrument_directive(int(key))
+    program = GM_PROGRAM_BY_INSTRUMENT.get(key)
+    if program is not None:
+        return f"\\instrument {program}"
+    escaped = instrument.replace("\\", "\\\\").replace('"', '\\"')
+    return f'\\instrument "{escaped}"'
+
+
 def _beat_tokens(score: SongScore, bpm: float) -> list[tuple[str, float]]:
     quantized = quantize_notes([tab.note for tab in score.tab_notes], bpm)
+    for idx in range(1, len(quantized)):
+        prev_raw = score.tab_notes[idx - 1].note
+        curr_raw = score.tab_notes[idx].note
+        raw_gap = curr_raw.start_sec - (prev_raw.start_sec + prev_raw.duration_sec)
+        prev_end = quantized[idx - 1].start_beat + quantized[idx - 1].duration_beats
+        gap = quantized[idx].start_beat - prev_end
+        if raw_gap <= 1e-6 and 0.0 < gap <= MAX_CONNECTED_GAP_BEATS + 1e-9:
+            quantized[idx].start_beat = prev_end
     tokens: list[tuple[str, float]] = []
     cursor = 0.0
     prev_tab_note: TabNote | None = None
@@ -146,6 +187,7 @@ def export_alphatex(
     score: SongScore,
     out_path: str | Path | None = None,
     bpm: float = 120.0,
+    instrument: str | int | None = None,
 ) -> Path:
     path = Path(out_path) if out_path is not None else Path("output") / f"{score.title or 'untitled'}.tex"
     path.parent.mkdir(parents=True, exist_ok=True)
@@ -156,6 +198,10 @@ def export_alphatex(
     key_sig = _alphatex_key_signature(score.detected_key)
     if key_sig:
         lines.append(f"\\ks {key_sig}")
+    lines.append(GUITAR_TUNING_DIRECTIVE)
+    directive = _instrument_directive(instrument)
+    if directive:
+        lines.append(directive)
     lines.extend([".", "\\ts (4 4)"])
     lines.extend(_bars(_beat_tokens(score, bpm)))
     path.write_text("\n".join(lines) + "\n", encoding="utf-8")

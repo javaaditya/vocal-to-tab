@@ -1,6 +1,7 @@
 from __future__ import annotations
 
-from typing import Literal
+from pathlib import Path
+from typing import Literal, overload
 
 import librosa
 import numpy as np
@@ -96,7 +97,7 @@ def _extract_pitch_pyin(
     y: np.ndarray,
     sr: int,
     hop_length: int,
-) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
+) -> tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray]:
     y = preprocess_for_pyin(y)
     f0, _voiced_flag, voiced_probs = librosa.pyin(
         y,
@@ -108,7 +109,7 @@ def _extract_pitch_pyin(
     times = librosa.times_like(f0, sr=sr, hop_length=hop_length)
     rms = _frame_rms(y, hop_length=hop_length, n_frames=len(f0))
     f0, voiced_probs = recover_soft_pitch_frames(f0, voiced_probs, rms)
-    return times, f0, voiced_probs
+    return times, f0, voiced_probs, rms
 
 
 def _torchcrepe_predict(y_16k: np.ndarray) -> tuple[np.ndarray, np.ndarray]:
@@ -137,16 +138,42 @@ def _torchcrepe_predict(y_16k: np.ndarray) -> tuple[np.ndarray, np.ndarray]:
     return f0, periodicity
 
 
-def _extract_pitch_torchcrepe(y: np.ndarray, sr: int) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
+def _extract_pitch_torchcrepe(y: np.ndarray, sr: int) -> tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray]:
     y = np.asarray(y, dtype=float)
     if y.size == 0:
-        return np.array([], dtype=float), np.array([], dtype=float), np.array([], dtype=float)
+        empty = np.array([], dtype=float)
+        return empty, empty.copy(), empty.copy(), empty.copy()
     y = librosa.util.normalize(y)
     if sr != CREPE_SAMPLE_RATE:
         y = librosa.resample(y, orig_sr=sr, target_sr=CREPE_SAMPLE_RATE)
     f0, periodicity = _torchcrepe_predict(y)
     times = np.arange(len(f0), dtype=float) * (CREPE_HOP_LENGTH / float(CREPE_SAMPLE_RATE))
-    return times, f0, periodicity
+    rms = _frame_rms(y, hop_length=CREPE_HOP_LENGTH, n_frames=len(f0))
+    return times, f0, periodicity, rms
+
+
+@overload
+def extract_pitch(
+    audio_path: str,
+    sr: int = 22050,
+    hop_length: int = 512,
+    *,
+    backend: PitchBackend = "torchcrepe",
+    pre_emphasis: bool = True,
+    return_features: Literal[False] = False,
+) -> tuple[np.ndarray, np.ndarray, np.ndarray]: ...
+
+
+@overload
+def extract_pitch(
+    audio_path: str,
+    sr: int = 22050,
+    hop_length: int = 512,
+    *,
+    backend: PitchBackend = "torchcrepe",
+    pre_emphasis: bool = True,
+    return_features: Literal[True],
+) -> tuple[np.ndarray, np.ndarray, np.ndarray, dict[str, np.ndarray | None]]: ...
 
 
 def extract_pitch(
@@ -156,25 +183,58 @@ def extract_pitch(
     *,
     backend: PitchBackend = "torchcrepe",
     pre_emphasis: bool = True,
-) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
+    return_features: bool = False,
+) -> tuple[np.ndarray, np.ndarray, np.ndarray] | tuple[np.ndarray, np.ndarray, np.ndarray, dict[str, np.ndarray | None]]:
     y, sr = librosa.load(audio_path, sr=sr, mono=True)
     if backend == "torchcrepe":
-        return _extract_pitch_torchcrepe(y, sr)
-    if backend == "pyin":
+        times, f0, voiced_probs, rms = _extract_pitch_torchcrepe(y, sr)
+        features: dict[str, np.ndarray | None] = {"rms": rms, "periodicity": voiced_probs}
+    elif backend == "pyin":
         if pre_emphasis:
-            return _extract_pitch_pyin(y, sr=sr, hop_length=hop_length)
-        f0, _voiced_flag, voiced_probs = librosa.pyin(
-            y,
-            fmin=librosa.note_to_hz("E2"),
-            fmax=librosa.note_to_hz("E6"),
-            sr=sr,
-            hop_length=hop_length,
-        )
-        times = librosa.times_like(f0, sr=sr, hop_length=hop_length)
-        rms = _frame_rms(y, hop_length=hop_length, n_frames=len(f0))
-        f0, voiced_probs = recover_soft_pitch_frames(f0, voiced_probs, rms)
-        return times, f0, voiced_probs
-    raise ValueError(f"Unsupported pitch backend: {backend}")
+            times, f0, voiced_probs, rms = _extract_pitch_pyin(y, sr=sr, hop_length=hop_length)
+        else:
+            f0, _voiced_flag, voiced_probs = librosa.pyin(
+                y,
+                fmin=librosa.note_to_hz("E2"),
+                fmax=librosa.note_to_hz("E6"),
+                sr=sr,
+                hop_length=hop_length,
+            )
+            times = librosa.times_like(f0, sr=sr, hop_length=hop_length)
+            rms = _frame_rms(y, hop_length=hop_length, n_frames=len(f0))
+            f0, voiced_probs = recover_soft_pitch_frames(f0, voiced_probs, rms)
+        features = {"rms": rms, "periodicity": None}
+    else:
+        raise ValueError(f"Unsupported pitch backend: {backend}")
+    if return_features:
+        return times, f0, voiced_probs, features
+    return times, f0, voiced_probs
+
+
+def cache_torchcrepe_features(
+    audio_path: str,
+    cache_path: str | Path,
+    *,
+    sr: int = 22050,
+    max_duration_sec: float | None = None,
+) -> Path:
+    y, sr = librosa.load(audio_path, sr=sr, mono=True, duration=max_duration_sec)
+    times, f0, periodicity, rms = _extract_pitch_torchcrepe(y, sr)
+    path = Path(cache_path)
+    path.parent.mkdir(parents=True, exist_ok=True)
+    np.savez_compressed(path, times=times, f0=f0, periodicity=periodicity, rms=rms)
+    return path
+
+
+def load_cached_features(
+    cache_path: str | Path,
+) -> tuple[np.ndarray, np.ndarray, np.ndarray, dict[str, np.ndarray | None]]:
+    with np.load(cache_path) as data:
+        times = np.asarray(data["times"], dtype=float)
+        f0 = np.asarray(data["f0"], dtype=float)
+        periodicity = np.asarray(data["periodicity"], dtype=float)
+        rms = np.asarray(data["rms"], dtype=float)
+    return times, f0, periodicity, {"rms": rms, "periodicity": periodicity}
 
 
 def normalize_bpm(bpm: float) -> float:

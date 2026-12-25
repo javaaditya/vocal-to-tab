@@ -7,9 +7,14 @@ from vocal_to_tab.core.key import detect_key, normalize_key_name
 from vocal_to_tab.core.smooth import (
     _collapse_vibrato_trills,
     _fix_isolated_octave_drops,
+    _fix_octave_spikes,
+    _merge_short_micro_notes,
+    _prune_guitar_vibrato,
+    _fill_phrase_gaps,
     allowed_pitch_classes_for_key,
     frames_to_notes,
     hz_to_midi,
+    snap_out_of_key_notes,
     snap_to_scale,
 )
 from vocal_to_tab.models import Articulation, NoteEvent
@@ -79,11 +84,10 @@ def test_slide_detection() -> None:
     times = np.arange(0.0, 0.8, 0.02)
     probs = np.full(len(times), 0.95)
     f0 = np.full(len(times), 440.0)  # A4
-    # quick glide A4 -> A#4 -> B4 -> C5 over ~60ms
-    glide_idx = np.where((times >= 0.3) & (times < 0.36))[0]
-    f0[glide_idx[:2]] = 466.16
-    f0[glide_idx[2:]] = 493.88
-    f0[times >= 0.36] = 523.25  # C5 sustained
+    glide_idx = np.where((times >= 0.3) & (times < 0.46))[0]
+    f0[glide_idx[:4]] = 466.16
+    f0[glide_idx[4:]] = 493.88
+    f0[times >= 0.46] = 523.25  # C5 sustained
     notes = frames_to_notes(times, f0, probs, min_duration_ms=100.0)
     assert notes[0].midi == 69
     assert notes[-1].midi == 72
@@ -91,10 +95,9 @@ def test_slide_detection() -> None:
 
 
 def test_vibrato_detection() -> None:
-    times = np.arange(0.0, 0.6, 0.01)
+    times = np.arange(0.0, 1.0, 0.01)
     probs = np.full(len(times), 0.95)
-    # ~6 Hz vibrato around A4 with ~100 cents peak-to-peak
-    f0 = 440.0 * (2 ** ((30 * np.sin(2 * np.pi * 6 * times)) / 1200.0))
+    f0 = 440.0 * (2 ** ((45 * np.sin(2 * np.pi * 6 * times)) / 1200.0))
     notes = frames_to_notes(times, f0, probs, min_duration_ms=100.0)
     assert len(notes) == 1
     assert notes[0].midi == 69
@@ -306,10 +309,10 @@ def test_alternating_trill_collapses_to_sustained_vibrato() -> None:
 
 
 def test_frames_to_notes_collapses_whole_tone_vibrato_trill() -> None:
-    times = np.arange(0.0, 0.8, 0.01)
+    times = np.arange(0.0, 1.04, 0.01)
     f0 = np.full(len(times), 440.0)
     probs = np.full(len(times), 0.9)
-    for k in range(8):
+    for k in range(13):
         f0[k * 8 : (k + 1) * 8] = 440.0 if k % 2 == 0 else 493.88
 
     notes = frames_to_notes(times, f0, probs, min_duration_ms=45.0)
@@ -423,3 +426,164 @@ def test_consecutive_low_baritone_notes_not_lifted() -> None:
         NoteEvent(midi=72, start_sec=0.45, duration_sec=0.4, confidence=0.9),
     ]
     assert [n.midi for n in _fix_isolated_octave_drops(leap_notes)] == [50, 48, 72]
+
+
+def test_isolated_high_octave_spike_snapped_to_contour() -> None:
+    notes = [
+        NoteEvent(midi=m, start_sec=0.2 * i, duration_sec=0.2, confidence=0.9)
+        for i, m in enumerate([65, 67, 69, 81, 69, 67, 65])
+    ]
+
+    fixed = _fix_octave_spikes(notes)
+
+    assert [n.midi for n in fixed] == [65, 67, 69, 69, 69, 67, 65]
+
+
+def test_sustained_octave_leap_preserved_by_spike_filter() -> None:
+    pitches = [65, 67, 69, 81, 69, 67, 65]
+    notes = [
+        NoteEvent(
+            midi=m,
+            start_sec=0.2 * i,
+            duration_sec=0.8 if i == 3 else 0.2,
+            confidence=0.9,
+        )
+        for i, m in enumerate(pitches)
+    ]
+
+    assert [n.midi for n in _fix_octave_spikes(notes)] == pitches
+
+
+def test_short_micro_note_absorbed_into_longer_host() -> None:
+    notes = [
+        NoteEvent(midi=69, start_sec=0.0, duration_sec=0.6, confidence=0.9),
+        NoteEvent(midi=71, start_sec=0.6, duration_sec=0.05, confidence=0.6),
+        NoteEvent(midi=69, start_sec=0.65, duration_sec=0.4, confidence=0.9),
+    ]
+
+    merged = _merge_short_micro_notes(notes)
+
+    assert [n.midi for n in merged] == [69, 69]
+    assert merged[0].duration_sec == pytest.approx(0.65)
+
+
+def test_short_chromatic_scoop_does_not_emit_step_notes() -> None:
+    times = np.arange(0.0, 0.8, 0.01)
+    f0 = np.full(len(times), 233.08)
+    probs = np.full(len(times), 0.9)
+    for k, hz in enumerate((207.65, 220.0, 233.08, 246.94, 261.63)):
+        f0[30 + k * 2 : 30 + (k + 1) * 2] = hz
+    f0[40:] = 261.63
+
+    notes = frames_to_notes(times, f0, probs)
+
+    assert [n.midi for n in notes] == [58, 60]
+    assert notes[0].start_sec == pytest.approx(0.0)
+    assert notes[1].start_sec == pytest.approx(0.38)
+
+
+def test_boundary_wobble_does_not_emit_alternating_notes() -> None:
+    times = np.arange(0.0, 1.0, 0.01)
+    f0 = np.full(len(times), 207.65)
+    probs = np.full(len(times), 0.9)
+    for k in range(20):
+        f0[40 + k * 2 : 40 + (k + 1) * 2] = 196.0 if k % 2 == 0 else 207.65
+
+    notes = frames_to_notes(times, f0, probs)
+
+    assert [n.midi for n in notes] == [56]
+    assert notes[0].duration_sec == pytest.approx(1.0)
+
+
+def test_vibrato_pruned_on_short_note_but_kept_on_sustained_note() -> None:
+    short = [NoteEvent(midi=69, start_sec=0.0, duration_sec=0.4, confidence=0.9, articulation=Articulation.VIBRATO)]
+    long = [NoteEvent(midi=69, start_sec=0.0, duration_sec=1.2, confidence=0.9, articulation=Articulation.VIBRATO)]
+
+    assert _prune_guitar_vibrato(short)[0].articulation == Articulation.NONE
+    assert _prune_guitar_vibrato(long)[0].articulation == Articulation.VIBRATO
+
+
+def test_snap_out_of_key_notes_preserves_sustained_chromatic_notes() -> None:
+    notes = [
+        NoteEvent(midi=66, start_sec=0.0, duration_sec=0.20, confidence=0.9),
+        NoteEvent(midi=66, start_sec=0.30, duration_sec=0.80, confidence=0.9),
+        NoteEvent(midi=67, start_sec=1.20, duration_sec=0.20, confidence=0.9),
+    ]
+
+    snapped = snap_out_of_key_notes(notes, "C major")
+
+    assert [n.midi for n in snapped] == [65, 66, 67]
+
+
+def test_fill_phrase_gaps_closes_short_gaps_but_keeps_rests() -> None:
+    notes = [
+        NoteEvent(midi=69, start_sec=0.0, duration_sec=0.40, confidence=0.9),
+        NoteEvent(midi=71, start_sec=0.50, duration_sec=0.20, confidence=0.9),
+        NoteEvent(midi=72, start_sec=0.95, duration_sec=0.30, confidence=0.9),
+    ]
+
+    filled = _fill_phrase_gaps(notes)
+
+    assert [n.duration_sec for n in filled] == [pytest.approx(0.50), pytest.approx(0.20), pytest.approx(0.30)]
+
+
+def _phrase_gap_frames(gap_rms: float, gap_periodicity: float) -> tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray, np.ndarray]:
+    times = np.arange(0.0, 1.20, 0.01)
+    f0 = np.full(len(times), 440.0)
+    f0[times >= 0.60] = 493.88
+    probs = np.full(len(times), 0.9)
+    rms = np.full(len(times), 0.4)
+    periodicity = np.full(len(times), 0.9)
+    gap = (times >= 0.50) & (times < 0.60)
+    probs[gap] = 0.3
+    rms[gap] = gap_rms
+    periodicity[gap] = gap_periodicity
+    return times, f0, probs, rms, periodicity
+
+
+def test_audio_aware_gap_sustained_energy_closes_legato() -> None:
+    times, f0, probs, rms, periodicity = _phrase_gap_frames(0.36, 0.85)
+
+    notes = frames_to_notes(
+        times,
+        f0,
+        probs,
+        conf_thresh=0.5,
+        rms=rms,
+        periodicity=periodicity,
+    )
+
+    assert len(notes) == 2
+    assert notes[0].start_sec + notes[0].duration_sec == pytest.approx(notes[1].start_sec)
+
+
+def test_audio_aware_gap_low_energy_dip_preserves_staccato_rest() -> None:
+    times, f0, probs, rms, periodicity = _phrase_gap_frames(0.04, 0.10)
+
+    notes = frames_to_notes(
+        times,
+        f0,
+        probs,
+        conf_thresh=0.5,
+        rms=rms,
+        periodicity=periodicity,
+    )
+
+    assert len(notes) == 2
+    assert notes[1].start_sec - (notes[0].start_sec + notes[0].duration_sec) == pytest.approx(0.10, abs=0.02)
+
+
+def test_audio_aware_gap_periodicity_crash_preserves_staccato_rest() -> None:
+    times, f0, probs, rms, periodicity = _phrase_gap_frames(0.38, 0.05)
+
+    notes = frames_to_notes(
+        times,
+        f0,
+        probs,
+        conf_thresh=0.5,
+        rms=rms,
+        periodicity=periodicity,
+    )
+
+    assert len(notes) == 2
+    assert notes[1].start_sec - (notes[0].start_sec + notes[0].duration_sec) == pytest.approx(0.10, abs=0.02)

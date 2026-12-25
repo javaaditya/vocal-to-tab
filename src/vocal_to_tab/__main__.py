@@ -3,13 +3,15 @@
 import argparse
 from pathlib import Path
 
-from vocal_to_tab.audio.pitch import estimate_tempo, extract_pitch
+from vocal_to_tab.audio.pitch import estimate_tempo, extract_pitch, load_cached_features
+from vocal_to_tab.audio.tempo_lookup import lookup_bpm
 from vocal_to_tab.core.key import NOTE_NAMES, detect_key, normalize_key_name
 from vocal_to_tab.core.optimizer import optimize_fretboard
+from vocal_to_tab.core.segmenter import analyze_acoustic_stats, segment_syllables, select_profile
 from vocal_to_tab.core.smooth import allowed_pitch_classes_for_key, frames_to_notes, snap_to_scale
-from vocal_to_tab.export.alphatex_export import export_alphatex
+from vocal_to_tab.export.alphatex_export import GM_PROGRAM_BY_INSTRUMENT, export_alphatex
 from vocal_to_tab.export.midi_export import articulation_counts, export_midi
-from vocal_to_tab.models import SongScore, TabNote
+from vocal_to_tab.models import NoteEvent, SongScore, TabNote
 
 
 def midi_to_name(midi: int) -> str:
@@ -28,6 +30,20 @@ def format_tab_note(tab_note: TabNote) -> str:
     )
 
 
+def write_score_csv(notes: list[NoteEvent], bpm: float, out_path: str | Path) -> Path:
+    path = Path(out_path)
+    path.parent.mkdir(parents=True, exist_ok=True)
+    scale = bpm / 60.0
+    lines = [f"# bpm={bpm:g}", "start_beat,duration_beats,midi,articulation"]
+    for note in notes:
+        start_beat = round(note.start_sec * scale, 4)
+        duration_beats = round(note.duration_sec * scale, 4)
+        art = "normal" if note.articulation.value == "none" else note.articulation.value
+        lines.append(f"{start_beat:g},{duration_beats:g},{note.midi},{art}")
+    path.write_text("\n".join(lines) + "\n", encoding="utf-8")
+    return path
+
+
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(prog="python -m vocal_to_tab")
     subparsers = parser.add_subparsers(dest="command", required=True)
@@ -36,7 +52,29 @@ def main(argv: list[str] | None = None) -> int:
     run_parser.add_argument("--style", choices=("warm", "bright"), default="warm")
     run_parser.add_argument("--backend", choices=("torchcrepe", "pyin"), default="torchcrepe")
     run_parser.add_argument("--out", type=str, default=None, help="Optional MIDI output path")
+    run_parser.add_argument("--pitch-cache", type=str, default=None, help="Optional cached torchcrepe .npz path")
+    run_parser.add_argument("--score-csv", type=str, default=None, help="Optional score.py output.csv path")
+    run_parser.add_argument("--segmenter", choices=("legacy", "syllable"), default="legacy")
+    run_parser.add_argument(
+        "--profile",
+        choices=("auto", "ballad", "pop", "dense"),
+        default="auto",
+        help="Syllable sensitivity profile (default: auto from acoustic stats)",
+    )
+    run_parser.add_argument(
+        "--snap-key",
+        action=argparse.BooleanOptionalAction,
+        default=False,
+        help="Snap short out-of-key notes to the detected scale (default: off)",
+    )
+    run_parser.add_argument("--first-beat", type=float, default=0.0, help="Beat-zero offset in seconds")
     run_parser.add_argument("--title", type=str, default=None)
+    run_parser.add_argument(
+        "--instrument",
+        type=str,
+        default=None,
+        help="Playback instrument name or GM program (e.g. 'Tenor Sax' or 66).",
+    )
 
     run_parser.add_argument("--key", type=str, default=None, help=argparse.SUPPRESS)
     run_parser.add_argument(
@@ -45,25 +83,76 @@ def main(argv: list[str] | None = None) -> int:
         default=None,
         help=argparse.SUPPRESS,
     )
-    run_parser.add_argument("--bpm", type=float, default=None, help=argparse.SUPPRESS)
+    run_parser.add_argument("--bpm", type=float, default=None, help="Exact tempo in BPM (overrides lookup / librosa)")
     run_parser.add_argument("--conf", type=float, default=None, help=argparse.SUPPRESS)
     run_parser.add_argument("--min-ms", type=float, default=45.0, help=argparse.SUPPRESS)
     args = parser.parse_args(argv)
 
     if args.command == "run":
         title = args.title or Path(args.audio_path).stem
+        if args.bpm is not None and args.bpm > 0:
+            bpm, bpm_source = args.bpm, "user"
+        else:
+            looked_up = lookup_bpm(title)
+            if looked_up is not None:
+                bpm, bpm_source = looked_up, "lookup"
+            else:
+                bpm, bpm_source = estimate_tempo(args.audio_path), "librosa"
+        if args.segmenter == "syllable" and bpm <= 0:
+            parser.error("--bpm > 0 is required when --segmenter syllable is used")
         explicit_key = normalize_key_name(args.key) if args.key else None
         snap = True if args.snap is None else args.snap
         allowed = allowed_pitch_classes_for_key(explicit_key) if explicit_key and snap else None
-        times, f0_hz, voiced_probs = extract_pitch(args.audio_path, backend=args.backend)
+        if args.pitch_cache:
+            times, f0_hz, voiced_probs, features = load_cached_features(args.pitch_cache)
+        else:
+            pitch_result = extract_pitch(args.audio_path, backend=args.backend, return_features=True)
+            if len(pitch_result) == 4:
+                times, f0_hz, voiced_probs, features = pitch_result
+            else:
+                times, f0_hz, voiced_probs = pitch_result
+                features = {}
         note_kwargs = {"conf_thresh": args.conf, "min_duration_ms": args.min_ms}
-        notes = frames_to_notes(times, f0_hz, voiced_probs, allowed_pitch_classes=allowed, **note_kwargs)
-        bpm = args.bpm if args.bpm is not None and args.bpm > 0 else estimate_tempo(args.audio_path)
+        chosen_profile = None
+        if args.segmenter == "syllable":
+            rms = features.get("rms")
+            acoustic_stats = (
+                analyze_acoustic_stats(times, f0_hz, voiced_probs, rms, bpm=bpm)
+                if rms is not None
+                else None
+            )
+            chosen_profile = select_profile(
+                acoustic_stats,
+                "pop" if args.profile == "auto" and acoustic_stats is None else args.profile,
+            )
+            notes, gap_counts = segment_syllables(
+                times,
+                f0_hz,
+                voiced_probs,
+                rms,
+                bpm=bpm,
+                first_beat=args.first_beat,
+                profile=chosen_profile,
+                return_gap_counts=True,
+            )
+        else:
+            notes = frames_to_notes(
+                times,
+                f0_hz,
+                voiced_probs,
+                allowed_pitch_classes=allowed,
+                auto_key_snap=args.snap_key and explicit_key is None,
+                rms=features.get("rms"),
+                periodicity=features.get("periodicity"),
+                **note_kwargs,
+            )
         detected_key = (
-            detect_key(frames_to_notes(times, f0_hz, voiced_probs, **note_kwargs)) if args.key else detect_key(notes)
+            detect_key(frames_to_notes(times, f0_hz, voiced_probs, **note_kwargs))
+            if args.key and args.segmenter == "legacy"
+            else detect_key(notes)
         )
         key = explicit_key or detected_key
-        if snap and explicit_key is None and key != "N/A":
+        if snap and explicit_key is not None and key != "N/A" and args.segmenter == "legacy":
             notes = snap_to_scale(notes, key)
         tab_notes, suggested_transpose = optimize_fretboard(notes, tone_profile=args.style)
         score = SongScore(
@@ -73,21 +162,42 @@ def main(argv: list[str] | None = None) -> int:
             tab_notes=tab_notes,
         )
         out_path = Path(args.out) if args.out else Path("output") / f"{title}.mid"
-        saved = export_midi(score, out_path, tempo_bpm=bpm)
-        saved_tex = export_alphatex(score, out_path.with_suffix(".tex"), bpm=bpm)
+        inst = args.instrument.strip() if args.instrument else None
+        program = 27
+        if inst is not None:
+            program = (
+                max(0, min(127, int(inst)))
+                if inst.isdigit()
+                else GM_PROGRAM_BY_INSTRUMENT.get(inst.lower(), 27)
+            )
+        saved = export_midi(score, out_path, tempo_bpm=bpm, program=program)
+        saved_tex = export_alphatex(score, out_path.with_suffix(".tex"), bpm=bpm, instrument=inst)
+        score_csv = write_score_csv([t.note for t in tab_notes], bpm, args.score_csv) if args.score_csv else None
 
         counts = articulation_counts(score)
         sign = "+" if suggested_transpose > 0 else ""
         print(f"Title: {title}")
         print(f"Style: {args.style}")
         print(f"Backend: {args.backend}")
-        print(f"Auto-detected BPM: {bpm:.1f}" if args.bpm is None else f"BPM (override): {bpm:.1f}")
+        print(f"BPM: {bpm:g} (source: {bpm_source})")
         print(f"Auto-detected key: {key}" if explicit_key is None else f"Key (override): {key}")
         print(f"Notes: {len(tab_notes)}")
         print(f"Suggested transpose: {sign}{suggested_transpose} semitones")
         print(f"Articulations: {counts if counts else '{}'}")
+        if args.segmenter == "syllable":
+            print(f"Profile: {chosen_profile.name}" + (" (auto)" if args.profile == "auto" else " (override)"))
+            if acoustic_stats is not None:
+                print(
+                    f"Acoustic stats: onset rate {acoustic_stats.rms_onset_rate_per_sec:.2f}/s, "
+                    f"voiced {acoustic_stats.voiced_frame_ratio:.0%}, "
+                    f"median voiced {acoustic_stats.median_voiced_segment_sec:.2f}s, "
+                    f"BPM {acoustic_stats.bpm:g}"
+                )
+            print(f"Gap classes: {dict(gap_counts)}")
         print(f"MIDI: {saved}")
         print(f"alphaTex: {saved_tex}")
+        if score_csv is not None:
+            print(f"Score CSV: {score_csv}")
     return 0
 
 

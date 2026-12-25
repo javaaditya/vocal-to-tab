@@ -8,7 +8,7 @@ import re
 from vocal_to_tab.audio.pitch import estimate_tempo, extract_pitch
 from vocal_to_tab.core.key import detect_key
 from vocal_to_tab.core.optimizer import optimize_fretboard
-from vocal_to_tab.core.smooth import frames_to_notes, snap_to_scale
+from vocal_to_tab.core.smooth import frames_to_notes
 from vocal_to_tab.export.alphatex_export import export_alphatex
 from vocal_to_tab.models import Articulation, SongScore
 
@@ -82,12 +82,17 @@ def run_benchmark_file(
     out_dir: Path = BENCHMARK_OUTPUT_DIR,
     style: str = "warm",
 ) -> BenchmarkMetrics:
-    times, f0_hz, voiced_probs = extract_pitch(str(audio_path), backend="torchcrepe")
-    notes = frames_to_notes(times, f0_hz, voiced_probs)
+    times, f0_hz, voiced_probs, features = extract_pitch(str(audio_path), backend="torchcrepe", return_features=True)
+    notes = frames_to_notes(
+        times,
+        f0_hz,
+        voiced_probs,
+        auto_key_snap=True,
+        rms=features.get("rms"),
+        periodicity=features.get("periodicity"),
+    )
     bpm = estimate_tempo(str(audio_path))
     detected_key = detect_key(notes)
-    if detected_key != "N/A":
-        notes = snap_to_scale(notes, detected_key)
     tab_notes, suggested_transpose = optimize_fretboard(notes, tone_profile=style)
     score = SongScore(
         title=audio_path.stem,
