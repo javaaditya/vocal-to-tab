@@ -3,6 +3,7 @@
 import argparse
 from pathlib import Path
 
+from vocal_to_tab.audio.game_backend import DEFAULT_GAME_DIR, DEFAULT_GAME_MODEL, GameConfig, extract_game_notes
 from vocal_to_tab.audio.pitch import estimate_tempo, extract_pitch, load_cached_features
 from vocal_to_tab.audio.tempo_lookup import lookup_bpm
 from vocal_to_tab.core.key import NOTE_NAMES, detect_key, normalize_key_name
@@ -54,7 +55,9 @@ def main(argv: list[str] | None = None) -> int:
     run_parser.add_argument("--out", type=str, default=None, help="Optional MIDI output path")
     run_parser.add_argument("--pitch-cache", type=str, default=None, help="Optional cached torchcrepe .npz path")
     run_parser.add_argument("--score-csv", type=str, default=None, help="Optional score.py output.csv path")
-    run_parser.add_argument("--segmenter", choices=("legacy", "syllable"), default="legacy")
+    run_parser.add_argument("--segmenter", choices=("legacy", "syllable", "game"), default="legacy")
+    run_parser.add_argument("--game-dir", type=str, default=str(DEFAULT_GAME_DIR), help=argparse.SUPPRESS)
+    run_parser.add_argument("--game-model", type=str, default=str(DEFAULT_GAME_MODEL), help=argparse.SUPPRESS)
     run_parser.add_argument(
         "--profile",
         choices=("auto", "ballad", "pop", "dense"),
@@ -103,54 +106,58 @@ def main(argv: list[str] | None = None) -> int:
         explicit_key = normalize_key_name(args.key) if args.key else None
         snap = True if args.snap is None else args.snap
         allowed = allowed_pitch_classes_for_key(explicit_key) if explicit_key and snap else None
-        if args.pitch_cache:
-            times, f0_hz, voiced_probs, features = load_cached_features(args.pitch_cache)
-        else:
-            pitch_result = extract_pitch(args.audio_path, backend=args.backend, return_features=True)
-            if len(pitch_result) == 4:
-                times, f0_hz, voiced_probs, features = pitch_result
-            else:
-                times, f0_hz, voiced_probs = pitch_result
-                features = {}
         note_kwargs = {"conf_thresh": args.conf, "min_duration_ms": args.min_ms}
         chosen_profile = None
-        if args.segmenter == "syllable":
-            rms = features.get("rms")
-            acoustic_stats = (
-                analyze_acoustic_stats(times, f0_hz, voiced_probs, rms, bpm=bpm)
-                if rms is not None
-                else None
+        if args.segmenter == "game":
+            game_config = GameConfig(
+                game_dir=Path(args.game_dir), model_path=Path(args.game_model)
             )
-            chosen_profile = select_profile(
-                acoustic_stats,
-                "pop" if args.profile == "auto" and acoustic_stats is None else args.profile,
-            )
-            notes, gap_counts = segment_syllables(
-                times,
-                f0_hz,
-                voiced_probs,
-                rms,
-                bpm=bpm,
-                first_beat=args.first_beat,
-                profile=chosen_profile,
-                return_gap_counts=True,
-            )
+            notes = extract_game_notes(args.audio_path, config=game_config)
         else:
-            notes = frames_to_notes(
-                times,
-                f0_hz,
-                voiced_probs,
-                allowed_pitch_classes=allowed,
-                auto_key_snap=args.snap_key and explicit_key is None,
-                rms=features.get("rms"),
-                periodicity=features.get("periodicity"),
-                **note_kwargs,
-            )
-        detected_key = (
-            detect_key(frames_to_notes(times, f0_hz, voiced_probs, **note_kwargs))
-            if args.key and args.segmenter == "legacy"
-            else detect_key(notes)
-        )
+            if args.pitch_cache:
+                times, f0_hz, voiced_probs, features = load_cached_features(args.pitch_cache)
+            else:
+                pitch_result = extract_pitch(args.audio_path, backend=args.backend, return_features=True)
+                if len(pitch_result) == 4:
+                    times, f0_hz, voiced_probs, features = pitch_result
+                else:
+                    times, f0_hz, voiced_probs = pitch_result
+                    features = {}
+            if args.segmenter == "syllable":
+                rms = features.get("rms")
+                acoustic_stats = (
+                    analyze_acoustic_stats(times, f0_hz, voiced_probs, rms, bpm=bpm)
+                    if rms is not None
+                    else None
+                )
+                chosen_profile = select_profile(
+                    acoustic_stats,
+                    "pop" if args.profile == "auto" and acoustic_stats is None else args.profile,
+                )
+                notes, gap_counts = segment_syllables(
+                    times,
+                    f0_hz,
+                    voiced_probs,
+                    rms,
+                    bpm=bpm,
+                    first_beat=args.first_beat,
+                    profile=chosen_profile,
+                    return_gap_counts=True,
+                )
+            else:
+                notes = frames_to_notes(
+                    times,
+                    f0_hz,
+                    voiced_probs,
+                    allowed_pitch_classes=allowed,
+                    auto_key_snap=args.snap_key and explicit_key is None,
+                    rms=features.get("rms"),
+                    periodicity=features.get("periodicity"),
+                    **note_kwargs,
+                )
+        detected_key = detect_key(notes)
+        if args.key and args.segmenter == "legacy":
+            detected_key = detect_key(frames_to_notes(times, f0_hz, voiced_probs, **note_kwargs))
         key = explicit_key or detected_key
         if snap and explicit_key is not None and key != "N/A" and args.segmenter == "legacy":
             notes = snap_to_scale(notes, key)
@@ -178,7 +185,8 @@ def main(argv: list[str] | None = None) -> int:
         sign = "+" if suggested_transpose > 0 else ""
         print(f"Title: {title}")
         print(f"Style: {args.style}")
-        print(f"Backend: {args.backend}")
+        print(f"Segmenter: {args.segmenter}")
+        print(f"Backend: {'GAME' if args.segmenter == 'game' else args.backend}")
         print(f"BPM: {bpm:g} (source: {bpm_source})")
         print(f"Auto-detected key: {key}" if explicit_key is None else f"Key (override): {key}")
         print(f"Notes: {len(tab_notes)}")

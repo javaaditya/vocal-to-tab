@@ -87,7 +87,7 @@ def test_export_alphatex_no_legato_across_string_change(tmp_path: Path) -> None:
     )
 
     text = export_alphatex(score, tmp_path / "legato.tex", bpm=120.0).read_text(encoding="utf-8")
-    assert "\\ks Em" in text
+    assert "\\ks Eminor" in text
     assert ":4 9.4 :4 16.5 :4 14.4 :4 r |" in text
 
 
@@ -140,14 +140,16 @@ def test_export_alphatex_emits_tuning_with_non_guitar_instrument(tmp_path: Path)
     ("detected_key", "expected_ks"),
     [
         ("G# major", "\\ks Ab"),
-        ("G# minor", "\\ks Abm"),
-        ("G#m", "\\ks Abm"),
-        ("g#m", "\\ks Abm"),
+        ("G# minor", "\\ks G#minor"),
+        ("G#m", "\\ks G#minor"),
+        ("g#m", "\\ks G#minor"),
+        ("Ab minor", "\\ks G#minor"),
         ("Ab major", "\\ks Ab"),
-        ("A# minor", "\\ks Bbm"),
+        ("A# minor", "\\ks A#minor"),
+        ("Bb minor", "\\ks A#minor"),
     ],
 )
-def test_export_alphatex_normalizes_sharp_keys_to_flat_for_alphatex_190(
+def test_export_alphatex_normalizes_keys_for_alphatex_190(
     tmp_path: Path, detected_key: str, expected_ks: str
 ) -> None:
     score = SongScore(title="Sharp Key", detected_key=detected_key, suggested_transpose=0, tab_notes=[])
@@ -155,7 +157,6 @@ def test_export_alphatex_normalizes_sharp_keys_to_flat_for_alphatex_190(
     text = export_alphatex(score, tmp_path / "key.tex", bpm=120.0, instrument=66).read_text(encoding="utf-8")
 
     assert expected_ks in text
-    assert "\\ks G#" not in text
     assert "\\tuning E4 B3 G3 D3 A2 E2" in text
     assert "\\instrument 66" in text
     assert text.index("\\tuning E4 B3 G3 D3 A2 E2") < text.index("\\instrument 66")
@@ -169,11 +170,11 @@ def test_export_alphatex_maps_db_minor_to_alphatex_190_c_sharp_minor(
 
     text = export_alphatex(score, tmp_path / "c_sharp_minor.tex", bpm=120.0).read_text(encoding="utf-8")
 
-    assert "\\ks C#m" in text
+    assert "\\ks C#minor" in text
     assert "\\ks Dbm" not in text
 
 
-@pytest.mark.parametrize(("detected_key", "expected_ks"), [("F# minor", "\\ks F#m"), ("Gbm", "\\ks F#m")])
+@pytest.mark.parametrize(("detected_key", "expected_ks"), [("F# minor", "\\ks F#minor"), ("Gbm", "\\ks F#minor")])
 def test_export_alphatex_maps_gb_minor_to_alphatex_190_f_sharp_minor(
     tmp_path: Path, detected_key: str, expected_ks: str
 ) -> None:
@@ -185,14 +186,33 @@ def test_export_alphatex_maps_gb_minor_to_alphatex_190_f_sharp_minor(
     assert "\\ks Gbm" not in text
 
 
-# AlphaTab v1.9.0 AlphaTex1EnumMappings.keySignature / keySignatureType supported
-# tonics, in the shorthand <tonic>[m] form used by our exports. Minor tonics with
-# 5-7 flats (Cbm, Gbm, Dbm) and G# major are not supported by AlphaTab 1.9.0.
+@pytest.mark.parametrize(
+    ("detected_key", "expected_ks"),
+    [
+        ("Am", "Aminor"),
+        ("A minor", "Aminor"),
+        ("Dm", "Dminor"),
+        ("Gm", "Gminor"),
+        ("Em", "Eminor"),
+        ("Ebm", "D#minor"),
+        ("Bbm", "A#minor"),
+    ],
+)
+def test_export_alphatex_emits_explicit_minor_name(detected_key: str, expected_ks: str) -> None:
+    assert _alphatex_key_signature(detected_key) == expected_ks
+
+
+# Exact \ks token list from AlphaTab v1.9.0
+# packages/alphatab/src/importer/alphaTex/AlphaTex1LanguageDefinitions.ts ('ks').
+# Shorthand minor tokens ("am", "em", ...) are NOT accepted; minor keys require
+# explicit "<tonic>minor" spellings.
 ALPHATAB_190_KS_TOKENS = frozenset(
     {
         "cb", "gb", "db", "ab", "eb", "bb", "f", "c", "g", "d", "a", "e", "b", "f#", "c#",
-        "abm", "ebm", "bbm", "fm", "cm", "gm", "dm", "am", "em", "bm",
-        "f#m", "c#m", "g#m", "d#m", "a#m",
+        "cbmajor", "abminor", "gbmajor", "ebminor", "dbmajor", "bbminor", "abmajor", "fminor",
+        "ebmajor", "cminor", "bbmajor", "gminor", "fmajor", "dminor", "cmajor", "aminor",
+        "gmajor", "eminor", "dmajor", "bminor", "amajor", "f#minor", "emajor", "c#minor",
+        "bmajor", "g#minor", "f#major", "d#minor", "c#major", "a#minor",
     }
 )
 

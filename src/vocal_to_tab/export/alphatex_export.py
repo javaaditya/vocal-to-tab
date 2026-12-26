@@ -33,10 +33,25 @@ LEGATO_MAX_FRET_DELTA = 3
 MAX_CONNECTED_GAP_BEATS = 0.25
 GUITAR_TUNING_DIRECTIVE = "\\tuning E4 B3 G3 D3 A2 E2"
 # AlphaTab 1.9.0 parses \ks with a single argument that must appear in BOTH
-# AlphaTex1EnumMappings.keySignature and keySignatureType. Minor keys with 5-7 flats
-# (e.g. Dbm, Gbm) and G# major are absent, so each tonic/mode needs its own spelling.
+# AlphaTex1EnumMappings.keySignature and keySignatureType. Shorthand minor tokens
+# (e.g. "Am", "Em") are NOT in keySignatureType; minor keys require explicit
+# "<tonic>minor" names. Indexed by canonical sharp pitch class (normalize_key_name
+# converts flats to sharps), so Dbm -> C#minor, Gbm -> F#minor, Bbm -> A#minor.
 ALPHATEX_MAJOR_KEYS = ("C", "Db", "D", "Eb", "E", "F", "Gb", "G", "Ab", "A", "Bb", "B")
-ALPHATEX_MINOR_KEYS = ("Cm", "C#m", "Dm", "Ebm", "Em", "Fm", "F#m", "Gm", "Abm", "Am", "Bbm", "Bm")
+ALPHATEX_MINOR_KEYS = (
+    "Cminor",
+    "C#minor",
+    "Dminor",
+    "D#minor",
+    "Eminor",
+    "Fminor",
+    "F#minor",
+    "Gminor",
+    "G#minor",
+    "Aminor",
+    "A#minor",
+    "Bminor",
+)
 SHARP_TO_PITCH_CLASS = {"C": 0, "C#": 1, "D": 2, "D#": 3, "E": 4, "F": 5,
                         "F#": 6, "G": 7, "G#": 8, "A": 9, "A#": 10, "B": 11}
 DEFAULT_PLAYBACK_INSTRUMENT = "Tenor Sax"
