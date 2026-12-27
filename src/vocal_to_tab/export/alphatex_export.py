@@ -39,6 +39,7 @@ LEGATO_ARTICULATIONS = frozenset(
 LEGATO_BEAT_GAP_TOL = 1e-6
 LEGATO_MAX_FRET_DELTA = 3
 MAX_CONNECTED_GAP_BEATS = 0.25
+BEND_WHOLE_STEP_FRETS = 2  # {b (0 4 0)} = 4 quarter-tones = whole step up
 GUITAR_TUNING_DIRECTIVE = "\\tuning E4 B3 G3 D3 A2 E2"
 # AlphaTab 1.9.0 parses \ks with a single argument that must appear in BOTH
 # AlphaTex1EnumMappings.keySignature and keySignatureType. Shorthand minor tokens
@@ -98,12 +99,31 @@ def _legato_tag(articulation: Articulation) -> str:
 
 
 def _non_legato_tags(articulation: Articulation) -> str:
-    # A note never carries both {b} and {v}; bend takes precedence.
-    if articulation == Articulation.BEND:
-        return "{b (0 4 0)}"
+    # Bends are emitted by _bend_fret_and_tag together with their fret offset.
     if articulation == Articulation.VIBRATO:
         return "{v}"
     return ""
+
+
+def _bend_fret_and_tag(piece: _Beat, plan: ArticulationPlan | None) -> tuple[int | None, str]:
+    """Apply the whole-step bend trap fix on emitted notes.
+
+    GAME's pitch is the *target* pitch to be heard. A ``{b (0 4 0)}`` bend up a
+    whole step must therefore start 2 frets lower on the same string; if that
+    starting fret would be < 1, the bend is stripped instead.
+    """
+    if (
+        plan is not None
+        or piece.tab_note is None
+        or piece.is_tie_destination
+        or piece.fret is None
+        or piece.tab_note.note.articulation != Articulation.BEND
+    ):
+        return piece.fret, ""
+    start_fret = piece.fret - BEND_WHOLE_STEP_FRETS
+    if start_fret < 1:
+        return piece.fret, ""
+    return start_fret, "{b (0 4 0)}"
 
 
 def _alphatex_key_signature(key_name: str) -> str | None:
@@ -332,11 +352,13 @@ def _bar_lines(score: SongScore, bpm: float, plan: ArticulationPlan | None = Non
     tokens: list[str] = []
     for idx, (piece, _start_beat) in enumerate(flat):
         following = flat[idx + 1][0] if idx + 1 < len(flat) else None
+        emitted_fret, bend_tag = _bend_fret_and_tag(piece, plan)
+        piece.fret = emitted_fret
         legato = _legato_tag_for_pair(piece, following, plan)
         if plan is not None:
             effects = _plan_effects(piece, plan)
         else:
-            effects = (
+            effects = bend_tag + (
                 _non_legato_tags(piece.tab_note.note.articulation)
                 if piece.tab_note is not None and not piece.is_tie_destination
                 else ""

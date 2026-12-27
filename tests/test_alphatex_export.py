@@ -313,7 +313,8 @@ def test_export_alphatex_guardrails_no_double_legato_no_bend_with_vibrato(tmp_pa
     )
     text = export_alphatex(score, tmp_path / "guard.tex", bpm=120.0).read_text(encoding="utf-8")
     bar = [line for line in text.splitlines() if line.startswith(":")][0]
-    assert bar == ":4 12.4{h}{b (0 4 0)} :4 10.4 :4 12.4{v} :4 8.4 |"
+    # Bend starts 2 frets lower (12 -> 10), matching the following 10.4 fret so no legato.
+    assert bar == ":4 10.4{b (0 4 0)} :4 10.4 :4 12.4{v} :4 8.4 |"
     assert "{p}" not in bar and "{s}" not in bar and "{b}" not in bar
     for token in bar.split():
         assert not ("{h}" in token and "{sl}" in token)
@@ -328,4 +329,19 @@ def test_export_alphatex_emits_bend_release_token(tmp_path: Path) -> None:
         tab_notes=[_tab(64, 0.0, 1.0, string_idx=2, fret=12, art=Articulation.BEND)],
     )
     text = export_alphatex(score, tmp_path / "bend.tex", bpm=120.0).read_text(encoding="utf-8")
-    assert ":2 12.4{b (0 4 0)} :2 r |" in text
+    assert ":2 10.4{b (0 4 0)} :2 r |" in text
+
+
+def test_export_alphatex_bend_shifts_fret_down_two_and_skips_below_three(tmp_path: Path) -> None:
+    score = SongScore(
+        title="Bend Offset",
+        detected_key="C major",
+        suggested_transpose=0,
+        tab_notes=[
+            _tab(64, 0.0, 0.5, string_idx=2, fret=10, art=Articulation.BEND),  # -> 8.4{b (0 4 0)}
+            _tab(65, 0.5, 0.5, string_idx=2, fret=3, art=Articulation.BEND),  # -> 1.4{b (0 4 0)}
+            _tab(66, 1.0, 0.5, string_idx=2, fret=2, art=Articulation.BEND),  # 2-2 < 1 -> strip bend
+        ],
+    )
+    text = export_alphatex(score, tmp_path / "bend_offset.tex", bpm=120.0).read_text(encoding="utf-8")
+    assert ":4 8.4{b (0 4 0)} :4 1.4{b (0 4 0)} :4 2.4 :4 r |" in text
