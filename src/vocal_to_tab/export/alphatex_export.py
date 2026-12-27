@@ -1,5 +1,8 @@
 from __future__ import annotations
 
+import math
+import re
+from dataclasses import dataclass
 from pathlib import Path
 
 from vocal_to_tab.core.key import normalize_key_name
@@ -9,15 +12,21 @@ from vocal_to_tab.core.quantize import (
     quantize_beats,
     quantize_notes,
 )
+from vocal_to_tab.core.articulations import ArticulationPlan
 from vocal_to_tab.models import Articulation, SongScore, TabNote
 
 BAR_BEATS = 4.0
+# AlphaTab 1.9.0 note-effect tokens: {h} = hammer-on/pull-off (first note of pair,
+# direction from next fret on the same string), {sl} = legato slide, {v} = vibrato,
+# {b (0 4 0)} = bend-and-release (quarter tones, 4 = whole step).
+# {s} (bass slap) and {p} (bass pop) are NEVER used for slides or pull-offs.
 ARTICULATION_TAGS = {
     Articulation.VIBRATO: "v",
     Articulation.HAMMER_ON: "h",
-    Articulation.PULL_OFF: "p",
-    Articulation.SLIDE_UP: "s",
-    Articulation.SLIDE_DOWN: "s",
+    Articulation.PULL_OFF: "h",
+    Articulation.SLIDE_UP: "sl",
+    Articulation.SLIDE_DOWN: "sl",
+    Articulation.BEND: "b (0 4 0)",
 }
 LEGATO_ARTICULATIONS = frozenset(
     {
@@ -27,7 +36,6 @@ LEGATO_ARTICULATIONS = frozenset(
         Articulation.SLIDE_DOWN,
     }
 )
-LEGATO_SUFFIXES = ("{h}", "{p}", "{s}")
 LEGATO_BEAT_GAP_TOL = 1e-6
 LEGATO_MAX_FRET_DELTA = 3
 MAX_CONNECTED_GAP_BEATS = 0.25
@@ -64,24 +72,38 @@ GM_PROGRAM_BY_INSTRUMENT = {
 }
 
 
+@dataclass(slots=True)
+class _Beat:
+    """One quantized timeline beat (rest, full note, or bar-crossing tie piece)."""
+
+    start_beat: float
+    duration_beats: float
+    code: int
+    is_rest: bool = False
+    tab_note: TabNote | None = None
+    tab_note_index: int | None = None
+    string_number: int | None = None
+    fret: int | None = None
+    is_tie_origin: bool = False
+    is_tie_destination: bool = False
+
+
 def _escape_title(title: str) -> str:
     return title.replace("\\", "\\\\").replace('"', '\\"')
 
 
-def _articulation_suffix(articulation: Articulation) -> str:
+def _legato_tag(articulation: Articulation) -> str:
     tag = ARTICULATION_TAGS.get(articulation)
-    return f"{{{tag}}}" if tag else ""
+    return f"{{{tag}}}" if tag in ("h", "sl") else ""
 
 
-def _strip_legato_suffix(token: str) -> str:
-    for suffix in LEGATO_SUFFIXES:
-        if token.endswith(suffix):
-            return token[: -len(suffix)]
-    return token
-
-
-def _rest_token(code: int) -> str:
-    return f":{code} r"
+def _non_legato_tags(articulation: Articulation) -> str:
+    # A note never carries both {b} and {v}; bend takes precedence.
+    if articulation == Articulation.BEND:
+        return "{b (0 4 0)}"
+    if articulation == Articulation.VIBRATO:
+        return "{v}"
+    return ""
 
 
 def _alphatex_key_signature(key_name: str) -> str | None:
@@ -96,26 +118,156 @@ def _alphatex_key_signature(key_name: str) -> str | None:
     return table[SHARP_TO_PITCH_CLASS[tonic]]
 
 
-def _can_use_legato(tab_note: TabNote, prev_tab_note: TabNote | None, prev_end_beat: float, start_beat: float) -> bool:
-    art = tab_note.note.articulation
-    if art not in LEGATO_ARTICULATIONS:
-        return True
-    if prev_tab_note is None:
-        return False
-    if start_beat - prev_end_beat > LEGATO_BEAT_GAP_TOL:
-        return False
-    if tab_note.string_idx != prev_tab_note.string_idx:
-        return False
-    return abs(tab_note.fret - prev_tab_note.fret) <= LEGATO_MAX_FRET_DELTA
+def _legato_tag_for_pair(
+    current: _Beat, following: _Beat | None, plan: ArticulationPlan | None = None
+) -> str:
+    """Return the single validated AlphaTab 1.9.0 ``{h}``/``{sl}`` tag for ``current``.
+
+    Validation happens on emitted (post-quantization) beats: the tag sits on the
+    FIRST note of a same-string pair, never on a rest, on an earlier piece of a
+    bar-crossing tie, or after an inserted rest/gap. A bar-crossing tied note can
+    be the *destination* of a legato pair (AlphaTab 1.9.0 links to its first
+    piece), but never its origin tag on an earlier tied segment.
+    """
+    if following is None or following.is_rest or following.is_tie_destination:
+        return ""
+    if current.is_rest or current.is_tie_origin or current.tab_note is None or following.tab_note is None:
+        return ""
+    if following.start_beat - (current.start_beat + current.duration_beats) > LEGATO_BEAT_GAP_TOL:
+        return ""
+    if (
+        current.string_number is None
+        or following.string_number is None
+        or current.fret is None
+        or following.fret is None
+    ):
+        return ""
+    if current.string_number != following.string_number or current.fret == following.fret:
+        return ""
+    fret_delta = abs(following.fret - current.fret)
+    if plan is not None:
+        if (
+            current.tab_note_index is None
+            or following.tab_note_index != current.tab_note_index + 1
+            or not 0 <= current.tab_note_index < len(plan.effects)
+        ):
+            return ""
+        tag = plan.effects[current.tab_note_index].legato
+        if tag not in ("h", "sl") or fret_delta > (4 if tag == "h" else 12):
+            return ""
+        return f"{{{tag}}}"
+    if following.tab_note.note.articulation not in LEGATO_ARTICULATIONS or fret_delta > LEGATO_MAX_FRET_DELTA:
+        return ""
+    return _legato_tag(following.tab_note.note.articulation)
 
 
-def _note_token(tab_note: TabNote, code: int, prev_tab_note: TabNote | None, prev_end_beat: float, start_beat: float) -> str:
-    string_number = max(1, min(6, 6 - tab_note.string_idx))
-    art = tab_note.note.articulation
-    suffix = ""
-    if art != Articulation.NONE and _can_use_legato(tab_note, prev_tab_note, prev_end_beat, start_beat):
-        suffix = _articulation_suffix(art)
-    return f":{code} {tab_note.fret}.{string_number}{suffix}"
+def _can_use_legato(current: _Beat, following: _Beat | None, plan: ArticulationPlan | None = None) -> bool:
+    """Compatibility wrapper: True iff a single {h}/{sl} tag is valid on ``current``."""
+    return bool(_legato_tag_for_pair(current, following, plan))
+
+
+def _timeline(score: SongScore, bpm: float) -> list[_Beat]:
+    """Build a continuous quantized beat timeline of rests and notes."""
+    quantized = quantize_notes([tab.note for tab in score.tab_notes], bpm)
+    for idx in range(1, len(quantized)):
+        prev_raw = score.tab_notes[idx - 1].note
+        curr_raw = score.tab_notes[idx].note
+        raw_gap = curr_raw.start_sec - (prev_raw.start_sec + prev_raw.duration_sec)
+        prev_end = quantized[idx - 1].start_beat + quantized[idx - 1].duration_beats
+        gap = quantized[idx].start_beat - prev_end
+        if raw_gap <= 1e-6 and 0.0 < gap <= MAX_CONNECTED_GAP_BEATS + 1e-9:
+            quantized[idx].start_beat = prev_end
+
+    events: list[_Beat] = []
+    cursor = 0.0
+    for idx, (q, tab_note) in enumerate(zip(quantized, score.tab_notes)):
+        start = max(q.start_beat, cursor)
+        for code in duration_parts(quantize_beats(start - cursor)):
+            beats = BAR_BEATS / code
+            events.append(_Beat(cursor, beats, code, is_rest=True))
+            cursor += beats
+        code = q.duration_code
+        duration_beats = q.duration_beats
+        if idx + 1 < len(quantized):
+            available = quantize_beats(quantized[idx + 1].start_beat - start)
+            if available > 0 and duration_beats > available:
+                code = floor_duration_code(available)
+                duration_beats = BAR_BEATS / code
+        string_number = max(1, min(6, 6 - tab_note.string_idx))
+        events.append(
+            _Beat(
+                start,
+                duration_beats,
+                code,
+                tab_note=tab_note,
+                tab_note_index=idx,
+                string_number=string_number,
+                fret=tab_note.fret,
+            )
+        )
+        cursor = start + duration_beats
+    return events
+
+
+def _split_into_bars(events: list[_Beat]) -> list[list[_Beat]]:
+    """Split bar-crossing notes with tie destinations instead of rest-padding."""
+    bars: list[list[_Beat]] = [[]]
+    for event in events:
+        pos = event.start_beat
+        end = pos + event.duration_beats
+        first_piece = True
+        while pos < end - 1e-9:
+            bar_index = math.floor((pos + 1e-9) / BAR_BEATS)
+            while len(bars) <= bar_index:
+                bars.append([])
+            bar_end = (bar_index + 1) * BAR_BEATS
+            seg_end = min(end, bar_end)
+            codes = duration_parts(quantize_beats(seg_end - pos))
+            is_last_segment = seg_end >= end - 1e-9
+            for idx, code in enumerate(codes):
+                beats = BAR_BEATS / code
+                is_last = is_last_segment and idx == len(codes) - 1
+                if event.is_rest:
+                    piece = _Beat(0.0, beats, code, is_rest=True)
+                else:
+                    piece = _Beat(
+                        0.0,
+                        beats,
+                        code,
+                        tab_note=event.tab_note,
+                        tab_note_index=event.tab_note_index,
+                        string_number=event.string_number,
+                        fret=event.fret,
+                        is_tie_destination=not first_piece,
+                        is_tie_origin=not is_last,
+                    )
+                bars[bar_index].append(piece)
+                first_piece = False
+                pos += beats
+    used = sum(piece.duration_beats for piece in bars[-1])
+    if used < BAR_BEATS - 1e-9:
+        for code in duration_parts(quantize_beats(BAR_BEATS - used)):
+            bars[-1].append(_Beat(0.0, BAR_BEATS / code, code, is_rest=True))
+    return bars
+
+
+def _flatten_with_beats(bars: list[list[_Beat]]) -> list[tuple[_Beat, float]]:
+    flat: list[tuple[_Beat, float]] = []
+    for bar_index, bar in enumerate(bars):
+        beat = 0.0
+        for piece in bar:
+            flat.append((piece, bar_index * BAR_BEATS + beat))
+            beat += piece.duration_beats
+    return flat
+
+
+def _format_piece(piece: _Beat, legato_tag: str, effects: str) -> str:
+    duration = f":{piece.code}"
+    if piece.is_rest:
+        return f"{duration} r"
+    assert piece.string_number is not None
+    note = f"-.{piece.string_number}" if piece.is_tie_destination else f"{piece.fret}.{piece.string_number}"
+    return f"{duration} {note}{legato_tag}{effects}"
 
 
 def _instrument_directive(instrument: str | int | None) -> str | None:
@@ -135,80 +287,13 @@ def _instrument_directive(instrument: str | int | None) -> str | None:
     return f'\\instrument "{escaped}"'
 
 
-def _beat_tokens(score: SongScore, bpm: float) -> list[tuple[str, float]]:
-    quantized = quantize_notes([tab.note for tab in score.tab_notes], bpm)
-    for idx in range(1, len(quantized)):
-        prev_raw = score.tab_notes[idx - 1].note
-        curr_raw = score.tab_notes[idx].note
-        raw_gap = curr_raw.start_sec - (prev_raw.start_sec + prev_raw.duration_sec)
-        prev_end = quantized[idx - 1].start_beat + quantized[idx - 1].duration_beats
-        gap = quantized[idx].start_beat - prev_end
-        if raw_gap <= 1e-6 and 0.0 < gap <= MAX_CONNECTED_GAP_BEATS + 1e-9:
-            quantized[idx].start_beat = prev_end
-    tokens: list[tuple[str, float]] = []
-    cursor = 0.0
-    prev_tab_note: TabNote | None = None
-    prev_end_beat = 0.0
-    for idx, (q, tab_note) in enumerate(zip(quantized, score.tab_notes)):
-        start = max(q.start_beat, cursor)
-        for code in duration_parts(quantize_beats(start - cursor)):
-            tokens.append((_rest_token(code), BAR_BEATS / code))
-        code = q.duration_code
-        duration_beats = q.duration_beats
-        if idx + 1 < len(quantized):
-            available = quantize_beats(quantized[idx + 1].start_beat - start)
-            if available > 0 and duration_beats > available:
-                code = floor_duration_code(available)
-                duration_beats = BAR_BEATS / code
-        tokens.append((_note_token(tab_note, code, prev_tab_note, prev_end_beat, start), duration_beats))
-        prev_tab_note = tab_note
-        prev_end_beat = start + duration_beats
-        cursor = prev_end_beat
-    return tokens
-
-
-def _bars(tokens: list[tuple[str, float]]) -> list[str]:
-    bars: list[str] = []
-    current: list[str] = []
-    bar_beats = 0.0
-    after_rest = True
-    for token, beats in tokens:
-        if bar_beats + beats > BAR_BEATS + 1e-9:
-            pad = BAR_BEATS - bar_beats
-            if pad > 1e-9:
-                current.extend(_rest_token(code) for code in duration_parts(pad))
-                after_rest = True
-            bars.append(" ".join(current))
-            current = []
-            bar_beats = 0.0
-        if token.endswith(" r"):
-            after_rest = True
-        else:
-            if after_rest:
-                token = _strip_legato_suffix(token)
-            after_rest = False
-        current.append(token)
-        bar_beats += beats
-        if bar_beats + 1e-9 >= BAR_BEATS:
-            bars.append(" ".join(current))
-            current = []
-            bar_beats = 0.0
-    if current or not bars:
-        pad = BAR_BEATS - bar_beats
-        if pad > 1e-9:
-            current.extend(_rest_token(code) for code in duration_parts(pad))
-        bars.append(" ".join(current))
-    return [f"{bar} |" for bar in bars]
-
-
-def export_alphatex(
+def _bars(
     score: SongScore,
-    out_path: str | Path | None = None,
-    bpm: float = 120.0,
+    bpm: float,
     instrument: str | int | None = None,
-) -> Path:
-    path = Path(out_path) if out_path is not None else Path("output") / f"{score.title or 'untitled'}.tex"
-    path.parent.mkdir(parents=True, exist_ok=True)
+    plan: ArticulationPlan | None = None,
+) -> list[str]:
+    """Build alphaTex metadata header + tied bar lines (no rest-padding drift)."""
     lines = [
         f'\\title "{_escape_title(score.title or "Untitled")}"',
         f"\\tempo {bpm:g}",
@@ -221,11 +306,79 @@ def export_alphatex(
     if directive:
         lines.append(directive)
     lines.extend([".", "\\ts (4 4)"])
-    lines.extend(_bars(_beat_tokens(score, bpm)))
+    lines.extend(_bar_lines(score, bpm, plan))
+    return lines
+
+
+def _plan_effects(piece: _Beat, plan: ArticulationPlan) -> str:
+    if piece.tab_note is None or piece.is_tie_destination or piece.tab_note_index is None:
+        return ""
+    if not 0 <= piece.tab_note_index < len(plan.effects):
+        return ""
+    eff = plan.effects[piece.tab_note_index]
+    tags = []
+    if eff.vibrato:
+        tags.append("{v}")
+    if eff.dynamics is not None:
+        tags.append(f"{{dy {eff.dynamics}}}")
+    return "".join(tags)
+
+
+def _bar_lines(score: SongScore, bpm: float, plan: ArticulationPlan | None = None) -> list[str]:
+    bars = _split_into_bars(_timeline(score, bpm))
+    flat = _flatten_with_beats(bars)
+    for piece, start_beat in flat:
+        piece.start_beat = start_beat
+    tokens: list[str] = []
+    for idx, (piece, _start_beat) in enumerate(flat):
+        following = flat[idx + 1][0] if idx + 1 < len(flat) else None
+        legato = _legato_tag_for_pair(piece, following, plan)
+        if plan is not None:
+            effects = _plan_effects(piece, plan)
+        else:
+            effects = (
+                _non_legato_tags(piece.tab_note.note.articulation)
+                if piece.tab_note is not None and not piece.is_tie_destination
+                else ""
+            )
+        tokens.append(_format_piece(piece, legato, effects))
+    bar_texts: list[str] = []
+    offset = 0
+    for bar in bars:
+        bar_texts.append(" ".join(tokens[offset : offset + len(bar)]) + " |")
+        offset += len(bar)
+    return bar_texts
+
+
+def export_alphatex(
+    score: SongScore,
+    out_path: str | Path | None = None,
+    bpm: float = 120.0,
+    instrument: str | int | None = None,
+    plan: ArticulationPlan | None = None,
+) -> Path:
+    path = Path(out_path) if out_path is not None else Path("output") / f"{score.title or 'untitled'}.tex"
+    path.parent.mkdir(parents=True, exist_ok=True)
+    lines = _bars(score, bpm, instrument, plan)
     path.write_text("\n".join(lines) + "\n", encoding="utf-8")
     return path
 
 
+def emitted_effect_counts(tex: str) -> dict[str, int]:
+    """Count effects actually present in the exported alphaTex (post-guardrails)."""
+    return {
+        "h": len(re.findall(r"\{h\}", tex)),
+        "sl": len(re.findall(r"\{sl\}", tex)),
+        "v": len(re.findall(r"\{v\}", tex)),
+        "dy": len(re.findall(r"\{dy (?:p|mp|mf|f)\}", tex)),
+    }
+
+
+def emitted_dynamic_counts(tex: str) -> dict[str, int]:
+    """Count ``{dy p|mp|mf|f}`` beat-effect tokens in exported alphaTex."""
+    found = re.findall(r"\{dy (p|mp|mf|f)\}", tex)
+    return {level: found.count(level) for level in ("p", "mp", "mf", "f")}
+
+
 # All spellings in ALPHATEX_MAJOR_KEYS / ALPHATEX_MINOR_KEYS are accepted by
 # AlphaTab 1.9.0 as a single \ks argument (keySignature ∩ keySignatureType).
-

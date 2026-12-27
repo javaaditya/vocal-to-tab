@@ -6,11 +6,22 @@ from pathlib import Path
 from vocal_to_tab.audio.game_backend import DEFAULT_GAME_DIR, DEFAULT_GAME_MODEL, GameConfig, extract_game_notes
 from vocal_to_tab.audio.pitch import estimate_tempo, extract_pitch, load_cached_features
 from vocal_to_tab.audio.tempo_lookup import lookup_bpm
+from vocal_to_tab.core.articulations import (
+    AcousticFrameData,
+    ArticulationPlan,
+    build_articulation_plan,
+    load_articulation_frames,
+)
 from vocal_to_tab.core.key import NOTE_NAMES, detect_key, normalize_key_name
 from vocal_to_tab.core.optimizer import optimize_fretboard
 from vocal_to_tab.core.segmenter import analyze_acoustic_stats, segment_syllables, select_profile
 from vocal_to_tab.core.smooth import allowed_pitch_classes_for_key, frames_to_notes, snap_to_scale
-from vocal_to_tab.export.alphatex_export import GM_PROGRAM_BY_INSTRUMENT, export_alphatex
+from vocal_to_tab.export.alphatex_export import (
+    GM_PROGRAM_BY_INSTRUMENT,
+    emitted_dynamic_counts,
+    emitted_effect_counts,
+    export_alphatex,
+)
 from vocal_to_tab.export.midi_export import articulation_counts, export_midi
 from vocal_to_tab.models import NoteEvent, SongScore, TabNote
 
@@ -56,6 +67,7 @@ def main(argv: list[str] | None = None) -> int:
     run_parser.add_argument("--pitch-cache", type=str, default=None, help="Optional cached torchcrepe .npz path")
     run_parser.add_argument("--score-csv", type=str, default=None, help="Optional score.py output.csv path")
     run_parser.add_argument("--segmenter", choices=("legacy", "syllable", "game"), default="legacy")
+    run_parser.add_argument("--preset", choices=("clean",), default="clean", help="Articulation preset (default: clean)")
     run_parser.add_argument("--game-dir", type=str, default=str(DEFAULT_GAME_DIR), help=argparse.SUPPRESS)
     run_parser.add_argument("--game-model", type=str, default=str(DEFAULT_GAME_MODEL), help=argparse.SUPPRESS)
     run_parser.add_argument(
@@ -108,11 +120,13 @@ def main(argv: list[str] | None = None) -> int:
         allowed = allowed_pitch_classes_for_key(explicit_key) if explicit_key and snap else None
         note_kwargs = {"conf_thresh": args.conf, "min_duration_ms": args.min_ms}
         chosen_profile = None
+        frame_data: AcousticFrameData | None = None
         if args.segmenter == "game":
             game_config = GameConfig(
                 game_dir=Path(args.game_dir), model_path=Path(args.game_model)
             )
             notes = extract_game_notes(args.audio_path, config=game_config)
+            frame_data = load_articulation_frames(args.audio_path, args.pitch_cache)
         else:
             if args.pitch_cache:
                 times, f0_hz, voiced_probs, features = load_cached_features(args.pitch_cache)
@@ -123,6 +137,15 @@ def main(argv: list[str] | None = None) -> int:
                 else:
                     times, f0_hz, voiced_probs = pitch_result
                     features = {}
+            rms_frames = features.get("rms")
+            periodicity_frames = features.get("periodicity")
+            if rms_frames is not None:
+                frame_data = AcousticFrameData.from_arrays(
+                    times,
+                    f0_hz,
+                    periodicity_frames if periodicity_frames is not None else voiced_probs,
+                    rms_frames,
+                )
             if args.segmenter == "syllable":
                 rms = features.get("rms")
                 acoustic_stats = (
@@ -177,14 +200,26 @@ def main(argv: list[str] | None = None) -> int:
                 if inst.isdigit()
                 else GM_PROGRAM_BY_INSTRUMENT.get(inst.lower(), 27)
             )
+        plan = (
+            build_articulation_plan(score, frame_data, preset=args.preset)
+            if frame_data is not None
+            else ArticulationPlan(preset=args.preset, effects=())
+        )
         saved = export_midi(score, out_path, tempo_bpm=bpm, program=program)
-        saved_tex = export_alphatex(score, out_path.with_suffix(".tex"), bpm=bpm, instrument=inst)
+        saved_tex = export_alphatex(score, out_path.with_suffix(".tex"), bpm=bpm, instrument=inst, plan=plan)
         score_csv = write_score_csv([t.note for t in tab_notes], bpm, args.score_csv) if args.score_csv else None
 
         counts = articulation_counts(score)
+        tex_text = saved_tex.read_text(encoding="utf-8")
+        effect_counts = emitted_effect_counts(tex_text)
+        effect_pct = {
+            name: 100.0 * effect_counts[name] / len(tab_notes) if tab_notes else 0.0
+            for name in ("h", "sl", "v", "dy")
+        }
         sign = "+" if suggested_transpose > 0 else ""
         print(f"Title: {title}")
         print(f"Style: {args.style}")
+        print(f"Preset: {args.preset}")
         print(f"Segmenter: {args.segmenter}")
         print(f"Backend: {'GAME' if args.segmenter == 'game' else args.backend}")
         print(f"BPM: {bpm:g} (source: {bpm_source})")
@@ -192,6 +227,14 @@ def main(argv: list[str] | None = None) -> int:
         print(f"Notes: {len(tab_notes)}")
         print(f"Suggested transpose: {sign}{suggested_transpose} semitones")
         print(f"Articulations: {counts if counts else '{}'}")
+        print(
+            "Effects ("
+            + args.preset
+            + "): "
+            + ", ".join(f"{name} {effect_counts[name]} ({effect_pct[name]:.1f}%)" for name in ("h", "sl", "v", "dy"))
+        )
+        if effect_counts["dy"]:
+            print(f"Dynamics: {emitted_dynamic_counts(tex_text)}")
         if args.segmenter == "syllable":
             print(f"Profile: {chosen_profile.name}" + (" (auto)" if args.profile == "auto" else " (override)"))
             if acoustic_stats is not None:

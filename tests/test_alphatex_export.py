@@ -42,7 +42,10 @@ def test_export_alphatex_uses_optimizer_positions_and_articulations(tmp_path: Pa
     assert '\\title "Test Song"' in text
     assert "\\tempo 120" in text
     assert "\\ts (4 4)" in text
-    assert ":4 9.3{v} :8 11.3{h} :4 14.3{s} :4 r :8 r |" in text
+    # AlphaTab 1.9.0: {h}/{sl} sit on the FIRST note of a same-string pair.
+    assert ":4 9.3{h}{v} :8 11.3{sl} :4 14.3 :4 r :8 r |" in text
+    assert "{p}" not in text
+    assert "{s}" not in text
 
 
 def test_export_alphatex_string_mapping_and_rest_gap(tmp_path: Path) -> None:
@@ -91,10 +94,9 @@ def test_export_alphatex_no_legato_across_string_change(tmp_path: Path) -> None:
     assert ":4 9.4 :4 16.5 :4 14.4 :4 r |" in text
 
 
-def test_export_alphatex_strips_legato_after_rest_on_sustained_notes(tmp_path: Path) -> None:
-    # At 120 BPM, 1 beat = 0.5s.
-    # Whole notes after bar-wrap padding (rests inserted at end of bar) must strip {h}/{p}/{s} but keep {v}.
-    # Half notes after an explicit rest must also strip {h}/{p}/{s} while keeping {v}.
+def test_export_alphatex_strips_legato_without_valid_following_note(tmp_path: Path) -> None:
+    # A legato articulation on a note with no eligible same-string successor must
+    # never emit {h}/{sl}; {v} remains valid on standalone notes.
     for art, expected_suffix in (
         (Articulation.HAMMER_ON, ""),
         (Articulation.PULL_OFF, ""),
@@ -107,16 +109,60 @@ def test_export_alphatex_strips_legato_after_rest_on_sustained_notes(tmp_path: P
             detected_key="C major",
             suggested_transpose=0,
             tab_notes=[
-                _tab(64, 0.0, 1.5, string_idx=2, fret=14),  # 3 beats -> leaves 1 beat pad before whole note
-                _tab(66, 1.5, 2.0, string_idx=2, fret=16, art=art),  # wraps to next bar as :1 after :4 r
-                _tab(64, 4.0, 1.0, string_idx=2, fret=14, art=art),  # explicit :2 r before :2
+                _tab(64, 0.0, 0.5, string_idx=2, fret=14, art=art),
+                _tab(64, 0.75, 0.5, string_idx=2, fret=14, art=art),  # rest + same fret
             ],
         )
         text = export_alphatex(score, tmp_path / f"standalone_{art.value}.tex", bpm=120.0).read_text(
             encoding="utf-8"
         )
-        assert f":1 16.4{expected_suffix} |" in text
-        assert f":4 r :2 14.4{expected_suffix} :4 r |" in text
+        assert f":4 14.4{expected_suffix} :8 r :4 14.4{expected_suffix} :4 r :8 r |" in text
+
+
+def test_export_alphatex_bar_crossing_notes_tie_without_extra_rests(tmp_path: Path) -> None:
+    # At 120 BPM a beat is 0.5s. A 1.0s note starting at beat 3 crosses the bar
+    # line and must tie (":4 16.4 | :2 -.4 ...") instead of inserting rest pads.
+    score = SongScore(
+        title="Ties",
+        detected_key="C major",
+        suggested_transpose=0,
+        tab_notes=[
+            _tab(64, 0.0, 0.5, string_idx=2, fret=14),
+            _tab(64, 0.5, 0.5, string_idx=2, fret=14),
+            _tab(64, 1.0, 0.5, string_idx=2, fret=14),
+            _tab(66, 1.5, 1.0, string_idx=2, fret=16),  # beats 3..5, crosses bar 1
+            _tab(69, 2.5, 0.5, string_idx=2, fret=19),  # beat 5, delta 3 on same string
+        ],
+    )
+    text = export_alphatex(score, tmp_path / "ties.tex", bpm=120.0).read_text(encoding="utf-8")
+    bars = [line for line in text.splitlines() if line.startswith(":")]
+    assert bars == [
+        ":4 14.4 :4 14.4 :4 14.4 :4 16.4 |",
+        ":4 -.4 :4 19.4 :2 r |",
+    ]
+    # Every bar has exactly 4 beats; no rest pad was inserted at the bar line.
+    for bar in bars:
+        parts = bar.split(" |")[0].split()
+        beats = sum(4.0 / int(parts[i].lstrip(":")) for i in range(0, len(parts), 2))
+        assert beats == 4.0
+
+
+def test_export_alphatex_legato_on_last_piece_of_bar_crossing_tie(tmp_path: Path) -> None:
+    score = SongScore(
+        title="Tie Legato",
+        detected_key="C major",
+        suggested_transpose=0,
+        tab_notes=[
+            _tab(64, 0.0, 0.5, string_idx=2, fret=14),
+            _tab(64, 0.5, 0.5, string_idx=2, fret=14),
+            _tab(64, 1.0, 0.5, string_idx=2, fret=14),
+            _tab(66, 1.5, 1.0, string_idx=2, fret=16),
+            _tab(69, 2.5, 0.5, string_idx=2, fret=19, art=Articulation.HAMMER_ON),
+        ],
+    )
+    text = export_alphatex(score, tmp_path / "tie_legato.tex", bpm=120.0).read_text(encoding="utf-8")
+    assert ":4 14.4 :4 14.4 :4 14.4 :4 16.4 |" in text  # first piece has no {h}
+    assert ":4 -.4{h} :4 19.4 :2 r |" in text  # last piece carries {h}
 
 
 def test_export_alphatex_emits_tuning_with_non_guitar_instrument(tmp_path: Path) -> None:
@@ -224,3 +270,62 @@ def test_alphatex_key_signature_all_24_keys_valid_in_alphatex_190(mode: str) -> 
         assert key_sig is not None
         assert key_sig.lower() in ALPHATAB_190_KS_TOKENS, f"\\ks {key_sig} is invalid in AlphaTab 1.9.0"
         assert key_sig not in {"Dbm", "Gbm"}
+
+
+@pytest.mark.parametrize(
+    ("second_art", "expected_legato"),
+    [
+        (Articulation.HAMMER_ON, "{h}"),
+        (Articulation.PULL_OFF, "{h}"),
+        (Articulation.SLIDE_UP, "{sl}"),
+        (Articulation.SLIDE_DOWN, "{sl}"),
+    ],
+)
+def test_export_alphatex_legato_tags_on_first_note_alphatex_190(
+    tmp_path: Path, second_art: Articulation, expected_legato: str
+) -> None:
+    score = SongScore(
+        title="Legato First",
+        detected_key="C major",
+        suggested_transpose=0,
+        tab_notes=[
+            _tab(64, 0.0, 0.5, string_idx=2, fret=12),
+            _tab(62, 0.5, 0.5, string_idx=2, fret=10, art=second_art),
+        ],
+    )
+    text = export_alphatex(score, tmp_path / "legato_first.tex", bpm=120.0).read_text(encoding="utf-8")
+    assert f":4 12.4{expected_legato} :4 10.4 :2 r |" in text
+    assert "{p}" not in text
+    assert "{s}" not in text
+
+
+def test_export_alphatex_guardrails_no_double_legato_no_bend_with_vibrato(tmp_path: Path) -> None:
+    score = SongScore(
+        title="Guardrails",
+        detected_key="C major",
+        suggested_transpose=0,
+        tab_notes=[
+            _tab(64, 0.0, 0.5, string_idx=2, fret=12, art=Articulation.BEND),
+            _tab(62, 0.5, 0.5, string_idx=2, fret=10, art=Articulation.PULL_OFF),
+            _tab(64, 1.0, 0.5, string_idx=2, fret=12, art=Articulation.VIBRATO),
+            _tab(60, 1.5, 0.5, string_idx=2, fret=8, art=Articulation.SLIDE_UP),  # delta 4 > 3 -> no legato
+        ],
+    )
+    text = export_alphatex(score, tmp_path / "guard.tex", bpm=120.0).read_text(encoding="utf-8")
+    bar = [line for line in text.splitlines() if line.startswith(":")][0]
+    assert bar == ":4 12.4{h}{b (0 4 0)} :4 10.4 :4 12.4{v} :4 8.4 |"
+    assert "{p}" not in bar and "{s}" not in bar and "{b}" not in bar
+    for token in bar.split():
+        assert not ("{h}" in token and "{sl}" in token)
+        assert not ("{b (0 4 0)}" in token and "{v}" in token)
+
+
+def test_export_alphatex_emits_bend_release_token(tmp_path: Path) -> None:
+    score = SongScore(
+        title="Bend",
+        detected_key="C major",
+        suggested_transpose=0,
+        tab_notes=[_tab(64, 0.0, 1.0, string_idx=2, fret=12, art=Articulation.BEND)],
+    )
+    text = export_alphatex(score, tmp_path / "bend.tex", bpm=120.0).read_text(encoding="utf-8")
+    assert ":2 12.4{b (0 4 0)} :2 r |" in text

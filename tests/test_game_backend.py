@@ -1,8 +1,10 @@
 from __future__ import annotations
 
+import numpy as np
 import pytest
 
 from vocal_to_tab.audio.game_backend import parse_game_csv
+from vocal_to_tab.core.articulations import AcousticFrameData
 from vocal_to_tab.__main__ import main
 from vocal_to_tab.models import Articulation, NoteEvent
 
@@ -49,6 +51,11 @@ def test_game_segmenter_in_cli(
         lambda *_args, **_kwargs: calls.append("pitch"),
     )
     monkeypatch.setattr("vocal_to_tab.__main__.estimate_tempo", lambda _path: 120.0)
+    empty = np.array([], dtype=float)
+    monkeypatch.setattr(
+        "vocal_to_tab.__main__.load_articulation_frames",
+        lambda *_args, **_kwargs: AcousticFrameData.from_arrays(empty, empty, empty, empty),
+    )
 
     out = tmp_path / "game.mid"
     assert main(["run", "dummy.wav", "--segmenter", "game", "--instrument", "66", "--out", str(out)]) == 0

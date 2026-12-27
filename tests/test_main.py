@@ -26,6 +26,8 @@ def test_run_requires_no_optional_flags(tmp_path: pytest.TempPathFactory, monkey
     assert "Auto-detected key:" in summary
     assert "Notes:" in summary
     assert "Articulations:" in summary
+    assert "Preset: clean" in summary
+    assert "Effects (clean):" in summary
     assert str(out) in summary
 
     tex = out.with_suffix(".tex")
