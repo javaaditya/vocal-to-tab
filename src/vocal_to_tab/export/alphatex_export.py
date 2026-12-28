@@ -112,13 +112,16 @@ def _bend_fret_and_tag(piece: _Beat, plan: ArticulationPlan | None) -> tuple[int
     whole step must therefore start 2 frets lower on the same string; if that
     starting fret would be < 1, the bend is stripped instead.
     """
-    if (
-        plan is not None
-        or piece.tab_note is None
-        or piece.is_tie_destination
-        or piece.fret is None
-        or piece.tab_note.note.articulation != Articulation.BEND
-    ):
+    if piece.tab_note is None or piece.is_tie_destination or piece.fret is None:
+        return piece.fret, ""
+    if plan is not None:
+        if (
+            piece.tab_note_index is None
+            or not 0 <= piece.tab_note_index < len(plan.effects)
+            or not plan.effects[piece.tab_note_index].bend
+        ):
+            return piece.fret, ""
+    elif piece.tab_note.note.articulation != Articulation.BEND:
         return piece.fret, ""
     start_fret = piece.fret - BEND_WHOLE_STEP_FRETS
     if start_fret < 1:
@@ -330,18 +333,42 @@ def _bars(
     return lines
 
 
-def _plan_effects(piece: _Beat, plan: ArticulationPlan) -> str:
-    if piece.tab_note is None or piece.is_tie_destination or piece.tab_note_index is None:
+def _plan_effects(piece: _Beat, plan: ArticulationPlan, legato: str, bend_tag: str) -> str:
+    """Render up to two AlphaTab 1.9.0 brace groups: note effects, then beat effects.
+
+    AlphaTex accepts one note-effect group (immediately after ``fret.string``)
+    and one beat-effect group; multiple properties belong inside the same group,
+    separated by spaces. Legato sits first in the note group.
+    """
+    if piece.tab_note is None or piece.tab_note_index is None:
         return ""
     if not 0 <= piece.tab_note_index < len(plan.effects):
         return ""
     eff = plan.effects[piece.tab_note_index]
-    tags = []
-    if eff.vibrato:
-        tags.append("{v}")
-    if eff.dynamics is not None:
-        tags.append(f"{{dy {eff.dynamics}}}")
-    return "".join(tags)
+    # A bar-crossing tie destination may carry the legato tag (AlphaTab 1.9.0
+    # links it to the next note), but never any other effect.
+    if piece.is_tie_destination:
+        return f"{{{legato.strip('{}')}}}" if legato else ""
+    note_props = [token for token in (
+        legato.strip("{}"),
+        "v" if eff.vibrato else "",
+        bend_tag.strip("{}") if eff.bend else "",
+        "pm" if eff.pm else "",
+        "x" if eff.x else "",
+        "st" if eff.st else "",
+        "lr" if eff.lr else "",
+    ) if token]
+    beat_props = [token for token in (
+        f"dy {eff.dynamics}" if eff.dynamics is not None else "",
+        "f" if eff.f else "",
+        "fo" if eff.fo else "",
+        "vs" if eff.vs else "",
+        "tt" if eff.tt else "",
+        "tb (0 -4 0)" if eff.tb else "",
+    ) if token]
+    note_group = f"{{{ ' '.join(note_props) }}}" if note_props else ""
+    beat_group = f"{{{ ' '.join(beat_props) }}}" if beat_props else ""
+    return note_group + beat_group
 
 
 def _bar_lines(score: SongScore, bpm: float, plan: ArticulationPlan | None = None) -> list[str]:
@@ -356,14 +383,15 @@ def _bar_lines(score: SongScore, bpm: float, plan: ArticulationPlan | None = Non
         piece.fret = emitted_fret
         legato = _legato_tag_for_pair(piece, following, plan)
         if plan is not None:
-            effects = _plan_effects(piece, plan)
+            effects = _plan_effects(piece, plan, legato, bend_tag)
+            tokens.append(_format_piece(piece, "", effects))
         else:
             effects = bend_tag + (
                 _non_legato_tags(piece.tab_note.note.articulation)
                 if piece.tab_note is not None and not piece.is_tie_destination
                 else ""
             )
-        tokens.append(_format_piece(piece, legato, effects))
+            tokens.append(_format_piece(piece, legato, effects))
     bar_texts: list[str] = []
     offset = 0
     for bar in bars:
@@ -386,14 +414,26 @@ def export_alphatex(
     return path
 
 
+EFFECT_PROPERTY_RE = re.compile(r"dy (?:p|mp|mf|f)|b \(0 4 0\)|tb \(0 -4 0\)|\S+")
+EFFECT_NAMES: tuple[str, ...] = (
+    "h", "sl", "v", "dy", "b", "pm", "x", "st", "lr", "tb", "tt", "f", "fo", "vs"
+)
+_EFFECT_TOKEN_MAP = {
+    "b (0 4 0)": "b",
+    "tb (0 -4 0)": "tb",
+    **{f"dy {level}": "dy" for level in ("p", "mp", "mf", "f")},
+}
+
+
 def emitted_effect_counts(tex: str) -> dict[str, int]:
     """Count effects actually present in the exported alphaTex (post-guardrails)."""
-    return {
-        "h": len(re.findall(r"\{h\}", tex)),
-        "sl": len(re.findall(r"\{sl\}", tex)),
-        "v": len(re.findall(r"\{v\}", tex)),
-        "dy": len(re.findall(r"\{dy (?:p|mp|mf|f)\}", tex)),
-    }
+    counts: dict[str, int] = {name: 0 for name in EFFECT_NAMES}
+    for group in re.findall(r"\{([^{}]*)\}", tex):
+        for token in EFFECT_PROPERTY_RE.findall(group):
+            name = _EFFECT_TOKEN_MAP.get(token, token)
+            if name in counts:
+                counts[name] += 1
+    return counts
 
 
 def emitted_dynamic_counts(tex: str) -> dict[str, int]:

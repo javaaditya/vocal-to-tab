@@ -9,9 +9,10 @@ from vocal_to_tab.audio.tempo_lookup import lookup_bpm
 from vocal_to_tab.core.articulations import (
     AcousticFrameData,
     ArticulationPlan,
-    build_articulation_plan,
     load_articulation_frames,
+    predict_symbolic_articulations,
 )
+from vocal_to_tab.core.articulations_config import rules_for_preset
 from vocal_to_tab.core.key import NOTE_NAMES, detect_key, normalize_key_name
 from vocal_to_tab.core.optimizer import optimize_fretboard
 from vocal_to_tab.core.segmenter import analyze_acoustic_stats, segment_syllables, select_profile
@@ -67,7 +68,12 @@ def main(argv: list[str] | None = None) -> int:
     run_parser.add_argument("--pitch-cache", type=str, default=None, help="Optional cached torchcrepe .npz path")
     run_parser.add_argument("--score-csv", type=str, default=None, help="Optional score.py output.csv path")
     run_parser.add_argument("--segmenter", choices=("legacy", "syllable", "game"), default="legacy")
-    run_parser.add_argument("--preset", choices=("clean",), default="clean", help="Articulation preset (default: clean)")
+    run_parser.add_argument(
+        "--preset", choices=("clean", "expressive"), default="clean", help="Articulation preset (default: clean)"
+    )
+    run_parser.add_argument(
+        "--articulation-model", type=str, default=None, help="Optional saved sklearn symbolic articulation model"
+    )
     run_parser.add_argument("--game-dir", type=str, default=str(DEFAULT_GAME_DIR), help=argparse.SUPPRESS)
     run_parser.add_argument("--game-model", type=str, default=str(DEFAULT_GAME_MODEL), help=argparse.SUPPRESS)
     run_parser.add_argument(
@@ -200,11 +206,17 @@ def main(argv: list[str] | None = None) -> int:
                 if inst.isdigit()
                 else GM_PROGRAM_BY_INSTRUMENT.get(inst.lower(), 27)
             )
-        plan = (
-            build_articulation_plan(score, frame_data, preset=args.preset)
-            if frame_data is not None
-            else ArticulationPlan(preset=args.preset, effects=())
-        )
+        if frame_data is not None:
+            plan = predict_symbolic_articulations(
+                [tab.note for tab in tab_notes],
+                model_path=args.articulation_model,
+                frames=frame_data,
+                score=score,
+                preset=args.preset,
+                bpm=bpm,
+            )
+        else:
+            plan = ArticulationPlan(preset=args.preset, effects=())
         saved = export_midi(score, out_path, tempo_bpm=bpm, program=program)
         saved_tex = export_alphatex(score, out_path.with_suffix(".tex"), bpm=bpm, instrument=inst, plan=plan)
         score_csv = write_score_csv([t.note for t in tab_notes], bpm, args.score_csv) if args.score_csv else None
@@ -212,9 +224,10 @@ def main(argv: list[str] | None = None) -> int:
         counts = articulation_counts(score)
         tex_text = saved_tex.read_text(encoding="utf-8")
         effect_counts = emitted_effect_counts(tex_text)
+        effect_names = tuple(rule.name for rule in rules_for_preset(args.preset))
         effect_pct = {
             name: 100.0 * effect_counts[name] / len(tab_notes) if tab_notes else 0.0
-            for name in ("h", "sl", "v", "dy")
+            for name in effect_names
         }
         sign = "+" if suggested_transpose > 0 else ""
         print(f"Title: {title}")
@@ -231,7 +244,7 @@ def main(argv: list[str] | None = None) -> int:
             "Effects ("
             + args.preset
             + "): "
-            + ", ".join(f"{name} {effect_counts[name]} ({effect_pct[name]:.1f}%)" for name in ("h", "sl", "v", "dy"))
+            + ", ".join(f"{name} {effect_counts[name]} ({effect_pct[name]:.1f}%)" for name in effect_names)
         )
         if effect_counts["dy"]:
             print(f"Dynamics: {emitted_dynamic_counts(tex_text)}")

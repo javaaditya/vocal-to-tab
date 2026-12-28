@@ -7,6 +7,7 @@ import pytest
 
 from vocal_to_tab.core.acoustic import AcousticFrameData
 from vocal_to_tab.core.articulations import (
+    SYMBOLIC_FEATURE_COLUMNS,
     ArticulationPlan,
     NoteEffects,
     _h_smoothness,
@@ -67,6 +68,14 @@ def _score(notes: list[TabNote], key: str = "F# minor") -> SongScore:
     return SongScore(title="Test", detected_key=key, suggested_transpose=0, tab_notes=notes)
 
 
+class _StubArticulationModel:
+    """Picklable stand-in for a saved sklearn symbolic tab-context classifier."""
+
+    def predict(self, matrix: np.ndarray) -> np.ndarray:
+        assert matrix.shape[1] == len(SYMBOLIC_FEATURE_COLUMNS)
+        return np.array([[0, 1, 0], [1, 0, 0], [0, 0, 1]], dtype=int)[: len(matrix)]
+
+
 def _h_pair_frames(
     start: float = 0.0,
     dur: float = 0.4,
@@ -116,7 +125,7 @@ def test_clean_preset_table_is_data_driven_and_only_allows_listened_effects() ->
         rule.name for rule in CLEAN_RULES
     }
     with pytest.raises(ValueError, match="Unknown articulation preset"):
-        rules_for_preset("expressive")
+        rules_for_preset("bogus")
 
 
 @pytest.mark.parametrize(
@@ -327,9 +336,17 @@ def test_plan_export_strips_legato_after_rest(tmp_path) -> None:
 
 def test_emitted_effect_counts_match_exported_tokens() -> None:
     tex = "\n:4 9.4{h}{dy p} :4 11.4{sl}{dy mf} :4 14.4{v}{dy f} |"
-    assert emitted_effect_counts(tex) == {"h": 1, "sl": 1, "v": 1, "dy": 3}
+    counts = emitted_effect_counts(tex)
+    assert {k: counts[k] for k in ("h", "sl", "v", "dy")} == {"h": 1, "sl": 1, "v": 1, "dy": 3}
     assert emitted_dynamic_counts(tex) == {"p": 1, "mp": 0, "mf": 1, "f": 1}
-    assert emitted_effect_counts(":4 9.4{b (0 4 0)}{pm} |") == {"h": 0, "sl": 0, "v": 0, "dy": 0}
+    expressive_tex = (
+        ":4 9.4{b (0 4 0)}{dy p} :4 11.4{pm}{dy mp} :4 12.4{x st} :4 14.4{v lr}{dy f} |\n"
+        ":2 10.4{pm}{f dy mf} :2 11.4{tt}{tb (0 -4 0)} :2 12.4{fo} :2 13.4{vs} |"
+    )
+    assert {k: v for k, v in emitted_effect_counts(expressive_tex).items() if v} == {
+        "v": 1, "dy": 4, "b": 1, "pm": 2, "x": 1, "st": 1, "lr": 1,
+        "tb": 1, "tt": 1, "f": 1, "fo": 1, "vs": 1,
+    }
 
 
 def test_load_articulation_frames_from_npz_with_probs_and_no_rms(monkeypatch: pytest.MonkeyPatch, tmp_path) -> None:
@@ -344,3 +361,141 @@ def test_load_articulation_frames_from_npz_with_probs_and_no_rms(monkeypatch: py
     assert data.times.shape == times.shape
     assert np.allclose(data.periodicity, 0.8)
     assert np.allclose(data.rms[8:-8], 1.0)  # centered RMS tapers at the edges
+
+
+def test_expressive_preset_contains_only_listening_test_approved_effects() -> None:
+    from vocal_to_tab.core.articulations_config import EXPRESSIVE_RULES, EXCLUDED_EFFECTS
+
+    approved = {"h", "sl", "v", "dy", "b", "pm", "x", "st", "lr", "tb", "tt", "f", "fo", "vs"}
+    assert {rule.name for rule in EXPRESSIVE_RULES} == approved
+    assert set(rule.name for rule in rules_for_preset("clean")) < approved
+    assert not EXCLUDED_EFFECTS & approved
+    assert not EXCLUDED_EFFECTS & {rule.name for rule in rules_for_preset("expressive")}
+    for rule in EXPRESSIVE_RULES:
+        assert rule.preset == "expressive"
+        assert rule.required_cue and rule.preconditions
+        assert rule.priority >= 1
+    bend = rule_by_name("expressive", "b")
+    assert bend.max_rate is not None and bend.max_rate <= 0.05
+    assert bend.preconditions["min_fret"] == 3
+    assert {"v", "h", "sl"} <= set(bend.conflicts)
+    assert all(0.0 < (rule.max_rate or 1.0) <= 1.0 for rule in EXPRESSIVE_RULES)
+
+
+def test_expressive_conflicts_are_symmetric_and_never_share_a_note() -> None:
+    from vocal_to_tab.core.articulations import _active_effects, _note_conflicts
+    from vocal_to_tab.core.articulations_config import rules_for_preset
+
+    rules = {rule.name: rule for rule in rules_for_preset("expressive")}
+    for rule in rules.values():
+        for other in rule.conflicts:
+            assert rule.name in rules[other].conflicts or other in rules[rule.name].conflicts
+    eff = NoteEffects(vibrato=True, dynamics="mf")
+    assert _note_conflicts(rules["b"], eff, "expressive")
+    assert _note_conflicts(rules["h"], NoteEffects(dynamics="p"), "expressive") is False
+    assert _active_effects(eff) == {"v", "dy"}
+
+
+def test_expressive_plan_detects_approved_effects_with_conflicts_and_caps() -> None:
+    from vocal_to_tab.core.articulations import _active_effects
+
+    # A sequence with short quiet notes, a gap, sustained phrase ending, and a
+    # rising RMS contour to trigger various expressive rules.
+    notes = [
+        _tab(64, 0.00, 0.10, fret=9),
+        _tab(66, 0.10, 0.12, fret=11),
+        _tab(67, 0.22, 0.10, fret=12),
+        _tab(69, 0.32, 0.40, fret=14),
+        _tab(69, 0.80, 1.00, fret=14),
+    ]
+    times = np.arange(0.0, 2.0, 0.01)
+    rms = np.where(times < 0.32, 0.02, np.linspace(0.05, 0.5, len(times)))
+    frames = AcousticFrameData.from_arrays(
+        times,
+        np.full(len(times), midi_to_hz(69)),
+        np.full(len(times), 0.1),
+        rms,
+    )
+    plan = build_articulation_plan(_score(notes), frames, "expressive")
+    assert len(plan.effects) == len(notes)
+    assert all(len(_active_effects(eff) & {"h", "sl", "v", "b", "pm", "x", "st", "lr", "tb", "tt", "f", "fo", "vs"}) <= 2 for eff in plan.effects)
+    for name, count in plan.counts().items():
+        max_rate = rule_by_name("expressive", name).max_rate
+        if max_rate is not None:
+            assert count <= int(np.floor(max_rate * len(notes) + 1e-9))
+    assert set(plan.counts()) == {rule.name for rule in rules_for_preset("expressive")}
+
+
+def test_expressive_plan_detects_bend_scoop_and_guards_fret() -> None:
+    target = midi_to_hz(64)
+    below = target * 2.0 ** (-2.0 / 12.0)
+    notes = [_tab(64, 0.0, 0.5, fret=9)] + [
+        _tab(64, 0.6 + i * 0.5, 0.45, fret=1) for i in range(19)
+    ]
+
+    def f0_fn(t: float) -> float:
+        if t < 0.10:
+            return below
+        if t < 0.20:
+            return below * (target / below) ** ((t - 0.10) / 0.10)
+        return target
+
+    frames = _frames(notes[-1].note.start_sec + 1.0, f0_fn)
+    plan = build_articulation_plan(_score(notes), frames, "expressive")
+    assert plan.effects[0].bend is True
+    assert all(not eff.bend for eff in plan.effects[1:])  # fret < 3 -> no bend
+    assert plan.counts()["b"] == 1
+
+
+def test_expressive_export_groups_and_bend_offset(tmp_path) -> None:
+    from vocal_to_tab.core.articulations import NoteEffects
+
+    notes = [
+        _tab(64, 0.0, 0.5, fret=9),
+        _tab(66, 0.5, 0.5, fret=11),
+        _tab(67, 1.0, 0.5, fret=12),
+        _tab(69, 1.5, 0.5, fret=14),
+    ]
+    plan = ArticulationPlan(
+        preset="expressive",
+        effects=(
+            NoteEffects(bend=True, dynamics="p"),
+            NoteEffects(pm=True, dynamics="mp"),
+            NoteEffects(x=True, st=True, dynamics="mf"),
+            NoteEffects(vibrato=True, lr=True, tb=True, dynamics="f"),
+        ),
+    )
+    text = export_alphatex(_score(notes), tmp_path / "expressive.tex", bpm=120.0, plan=plan).read_text(encoding="utf-8")
+    bar = [line for line in text.splitlines() if line.startswith(":")][0]
+    assert ":4 7.4{b (0 4 0)}{dy p} :4 11.4{pm}{dy mp} :4 12.4{x st}{dy mf} :4 14.4{v lr}{dy f tb (0 -4 0)} |" in text
+    assert all(token.count("{") <= 2 for token in bar.split())
+    assert "{s}" not in text and "{p}" not in text
+    assert not {"g", "nh", "tr", "waho", "wahc"} & set(emitted_effect_counts(text))
+
+
+def test_classifier_hook_falls_back_cleanly_without_a_model(monkeypatch: pytest.MonkeyPatch, tmp_path) -> None:
+    from vocal_to_tab.core.articulations import predict_symbolic_articulations
+
+    notes = [_tab(64, 0.0, 0.5, fret=9), _tab(66, 0.5, 0.5, fret=11)]
+    frames = _h_pair_frames()
+    score = _score(notes)
+    expected = build_articulation_plan(score, frames, "expressive")
+    assert predict_symbolic_articulations(notes, frames=frames, score=score, preset="expressive") == expected
+    assert predict_symbolic_articulations(
+        notes, model_path=tmp_path / "missing.joblib", frames=frames, score=score, preset="expressive"
+    ) == expected
+    assert predict_symbolic_articulations(notes).effects == (NoteEffects(), NoteEffects())
+
+
+def test_classifier_hook_accepts_saved_sklearn_model(tmp_path) -> None:
+    import joblib
+
+    from vocal_to_tab.core.articulations import predict_symbolic_articulations, symbolic_features
+
+    model_path = tmp_path / "symbolic.joblib"
+    joblib.dump(_StubArticulationModel(), model_path)
+    notes = [_tab(64, 0.0, 0.5, fret=9), _tab(66, 0.5, 0.5, fret=11), _tab(69, 1.0, 0.5, fret=14)]
+    plan = predict_symbolic_articulations(notes, model_path=model_path)
+    assert [eff.legato for eff in plan.effects] == ["sl", "h", None]
+    assert plan.effects[2].bend is True
+    assert symbolic_features(notes, bpm=120.0)[0]["duration_beats"] == 1.0
